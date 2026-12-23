@@ -1,104 +1,80 @@
 ---
-title: "A Deployment Is Not Reachable Just Because Its Pods Are Running"
+title: "Wiring Up Multi-Cluster GKE: Placement, Operators, Service Discovery, and VPC Peering"
 date: "2025-06-24"
-description: "The four systems I worked on so that a workload placed on multi-cluster GKE could actually be reached: Karmada placement, two Go operators for load balancing and routing, Fabric for hybrid service discovery, and a CIDR-allocating network API."
+description: "How four separate components handled multi-cluster GKE placement, cloud load balancers, hybrid Kubernetes/EC2 service discovery, and CIDR allocation without overlapping responsibilities."
 author: "Pranav Nedungadi"
 tags: ["Go", "Kubernetes", "GKE", "Networking", "Architecture"]
 ---
 
-# A Deployment Is Not Reachable Just Because Its Pods Are Running
+# Wiring Up Multi-Cluster GKE: Placement, Operators, Service Discovery, and VPC Peering
 
-Kubernetes will happily report a healthy Deployment that nobody can reach. The scheduler did its job and the pods are running. What's missing is a cloud load balancer, a route, a name the client can resolve, or a network path between two VPCs.
+Getting a Deployment to `Available` in Kubernetes only tells you the pods started. If a caller on an EC2 instance needs to send traffic to that service in another cloud or VPC, four separate layers still have to line up: cluster placement, load balancer provisioning and routing, name resolution across Kubernetes and VMs, and non-overlapping VPC peering.
 
-I worked on exactly that gap, building four related pieces:
-
-- a **Karmada-based deployment system** for multi-cluster GKE,
-- **two Go operators**, one that provisions load balancers and one that keeps routing up to date,
-- **Fabric**, a Go service-discovery system spanning Kubernetes and EC2,
-- a **network API** for CIDR allocation and cross-account VPC peering on AWS and GCP.
-
-None of them was a magic controller that made traffic work on its own. The most useful thing I learned was where each one's responsibility stopped and the next one's began.
-
-## Follow a request backward
-
-Picture a service running on an EC2 instance that needs to call a workload placed somewhere in our GKE clusters. For that call to work, four questions need compatible answers:
-
-1. Where should the workload run?
-2. Which serving endpoint reaches it?
-3. What name should the client resolve?
-4. Can packets travel between the two networks?
-
-A placement policy answers the first one and says nothing about the other three.
+At Dream11, I worked across all four pieces: a Karmada-based deployment setup for multi-cluster GKE, two Go operators for load balancers and routing, a hybrid service-discovery system called Fabric, and a network API for CIDR allocation and cross-account peering on AWS and GCP. Keeping those four boundaries clean ended up mattering more than any single controller.
 
 ```mermaid
 flowchart TD
-    D[Workload definition and placement policy] --> K[Karmada]
+    D[Workload + PropagationPolicy] --> K[Karmada]
     K --> A[GKE cluster A]
     K --> B[GKE cluster B]
-    A --> L[Load-balancer reconciliation]
+    A --> L[LB operator]
     B --> L
-    L --> R[Routing reconciliation]
-    R --> E[Reachable serving endpoints]
-    E --> F[Hybrid service discovery]
-    V[EC2 workload endpoints] --> F
-    F --> C[Cluster and VM clients]
-    N[Network allocation and peering] -. permits connectivity .-> C
-    N -. permits connectivity .-> E
+    L --> R[Routing operator]
+    R --> E[Serving endpoints]
+    E --> F[Fabric discovery]
+    V[EC2 ASG instances] --> F
+    F --> C[Cluster and VM callers]
+    N[CIDR ledger + VPC peering] -. network path .-> C
+    N -. network path .-> E
 ```
 
-Each arrow is a dependency between different systems. A DNS answer and a reachable address are not the same thing.
+## Cluster placement with Karmada
 
-## Placement: one workload, one policy
+Before Karmada, deploying to multiple GKE clusters meant running `kubectl apply` against each cluster in CI. That drifted quickly: a hotfix would land on one cluster, someone would patch the other by hand, and losing a cluster still required a human to scale up replicas elsewhere.
 
-Before Karmada, "multi-cluster" meant a deploy job that ran `kubectl apply` against each cluster in turn. That's two chances to drift. One cluster misses a hotfix. Someone `kubectl edit`s the other. And nothing in that script knows how to put the extra replicas somewhere else when a cluster goes down.
+Moving to Karmada let teams declare a workload once and pair it with a `PropagationPolicy` that picked eligible clusters and replica weights. Cluster-specific differences (ingress hostnames, node pools, regional secrets) went into an `OverridePolicy`. Anything that varied per cluster without an override eventually got hand-edited and overwritten on the next sync.
 
-With Karmada, a workload is declared once alongside a **PropagationPolicy**, which says which clusters are eligible and how replicas are split. An **OverridePolicy** covers the things that really do differ per cluster, like an ingress hostname, a node pool, or per-region secrets. Any difference that isn't in an override gets patched by hand eventually and then lost.
+One thing we had to be explicit about was what "failover" actually responded to. Karmada watches cluster health from the API server and node status. It knows when a cluster control plane goes unreachable or nodes drop out, not when an application starts returning 500s. Treating both as the same failure mode leads to false expectations during incidents, so we documented the exact signal each layer reacted to.
 
-Failover is that policy executing, not a person re-running a pipeline. "Failover" needs a precise meaning, though. Our cluster health came from the API server and node pools, not from the application's error rate. An unreachable control plane and an app returning 5xx are different failures, and Karmada only reacts to the signals it's given. Any failover arrow in a diagram should say what makes it fire.
+Placement also stops at scheduling pods. Once a workload lands in cluster A and cluster B, each cluster still needs cloud load balancers and routing entries before any external client can talk to it.
 
-Placement also doesn't create networking. Karmada puts the workload in the right clusters, and each cluster still needs its own cloud resources before anything can reach it. That's what the operators were for.
+## Splitting load balancers and routing into two Go operators
 
-## Two operators, two kinds of work
+We built two separate Go operators instead of one big networking controller: one reconciled cloud load balancers, and the other reconciled routing configuration.
 
-I split the cloud side into two Go operators: one provisions load balancers and the other reconciles routing. That gave each control loop a resource it clearly owned, so a Service change didn't trigger some indistinguishable bundle of cloud calls.
+Keeping them separate avoided shared-state races. When two control loops write to the same routing object, one reconciler can overwrite changes the other just applied. With one owner per resource, each operator computed desired state from current cluster inputs, checked whether cloud state already matched, and only called the cloud API when there was a real diff. Receiving a Kubernetes watch event did not automatically trigger a cloud write.
 
-The split mattered most for shared state. If two reconcilers both rewrite the same routing document, each can erase what the other wanted. So each operator computes the state it owns from current inputs, applies an idempotent change, and reports whether the observed state has caught up. Getting an event isn't, by itself, a reason to make a cloud API write.
+We batched related routing updates to stay under GCP API quotas, while making sure the full desired route table could be reconstructed from Kubernetes resources after an operator restart. Any pending update that lived only in an in-memory queue would disappear if the pod restarted mid-rollout.
 
-Batching related routing changes cuts down on API calls. A batch queue is only safe if the desired routes can be rebuilt after a restart, though. Otherwise the queue becomes the only copy of pending work, and it disappears with the pod.
-
-Cloud quotas were part of the controller design from the start. Retries in the SDK nested inside retries in the work queue can turn a throttled rollout into a much bigger one. You have to decide who owns retries, and how many writes can be outstanding at once, together.
+Retry behavior also had to be designed in one place. Combining client-go workqueue requeues with automatic retries inside the cloud SDK multiplied request volume right when the API started throttling. Bounding in-flight writes and owning retries at a single layer kept rollouts from amplifying rate limits.
 
 ## Fabric: one name for Kubernetes and EC2
 
-Some services stayed on EC2 while others moved to GKE, and callers shouldn't have had to care which. Kubernetes gives you `foo.ns.svc.cluster.local`. EC2 gives you an instance tag and an IP address that changes when the instance is replaced. In-cluster DNS knows nothing about the VMs, and the VMs don't run kube-proxy.
+Part of the fleet ran on GKE and part stayed on EC2. In-cluster DNS (`*.svc.cluster.local`) does not know about EC2 instances, and VMs do not run kube-proxy. We built Fabric in Go so callers could look up a service by a short logical name without knowing where it ran.
 
-Fabric watches both worlds and serves a single view of them:
+Fabric maintained a single `(name, backends, health)` view built from two watchers:
 
-- A record is `(name, backends, health)`. The name is a short label, not a cloud resource ID. Each backend is an `IP:port` tagged with its source (`k8s` or `ec2`), so when something looks wrong you can tell which watcher put it there.
-- The Kubernetes side follows EndpointSlices. The EC2 side follows Auto Scaling group instance state plus an explicit Fabric tag. An instance without the tag isn't included. Automatically including every VM in the VPC is how a bastion host ends up answering as `payments`.
-- Health is active. An instance the cloud reports as running, with a dead process inside, is the most common failure, so Fabric probes the port it's about to hand out.
-- There are two ways to query it. DNS serves clients that can only speak DNS. An HTTP lookup API returns every backend for clients that want to choose their own. TTLs are short, because caching a dead backend for a minute is worse than a few extra lookups.
+- On Kubernetes, it watched `EndpointSlice` objects.
+- On EC2, it watched Auto Scaling group instance states filtered by an explicit Fabric tag. Instances without that tag were ignored so unrelated VMs in the same VPC could never accidentally register under a service name.
 
-Fabric solves naming. It doesn't solve connectivity. Handing a VM a ClusterIP it has no route to just moves the failure from name resolution to connection setup. The addresses Fabric publishes have to be reachable from the clients that ask for them, which leads to the last piece.
+Each backend entry carried its `IP:port` along with its source (`k8s` or `ec2`), which made debugging bad endpoints much faster. Because cloud instance state frequently reports "running" while the process inside is dead, Fabric actively probed ports before serving them.
 
-## Network API: allocation comes before connectivity
+Callers could query Fabric over DNS for standard clients or over an HTTP API if they wanted the full backend list for client-side selection. DNS TTLs stayed short so a dead VM did not stay cached in callers for minutes.
 
-Teams regularly needed a VPC in another account, peered back to everything else, with an address range that didn't overlap anything already routed. That used to go through a ticket. The person filing it couldn't see overlaps, and they'd pick `10.0.0.0/16` because every tutorial does.
+Fabric only resolves names to addresses; it cannot make an unroutable address reachable. Publishing an internal `ClusterIP` to an EC2 caller just shifts the error from DNS resolution to a TCP timeout. Every address Fabric served had to sit on a network path that callers could actually reach.
 
-The network API I worked on turned that into a call: allocate a prefix, create the VPC, peer it, write the routes. The cloud SDK calls were the easy half. **The allocator was the product.**
+## CIDR allocation and cross-account peering
 
-- **A single ledger** of allocated prefixes per region and account, taken under a lock, so two requests can never carve out the same block. Live cloud state lags behind, so you can't infer allocations from it. The ledger is the source of truth.
-- **Small by default.** IPv4 space is the real constraint, so requests default to a `/24`, and a `/22` needs a recorded reason.
-- **Release only when the network is really gone.** An orphaned reservation is cheap to investigate. Reusing a prefix while an old route still points at it is how you blackhole another team's traffic.
-- **One interface, two clouds.** AWS and GCP model peering differently, so callers see `peer(src, dst)` and the implementation is two adapters. Exposing AWS-specific calls would have locked every caller in forever.
-- **Fail closed.** Overlaps are rejected outright. Route propagation is explicit, because an auto-accepted peering with no routes is a green API response and a blackhole. The response returns the CIDR that was actually allocated, which may differ from what the caller asked for.
+Teams spinning up services in new AWS or GCP accounts needed a VPC peered back to the rest of the network without colliding with existing routes. Previously that ran through tickets, where people routinely requested `10.0.0.0/16` because they could not see what was already taken.
 
-Reserving address space, creating cloud resources, and seeing working connectivity are three separate states. A partial failure can leave any combination of them done.
+The network API automated the full sequence: reserve a CIDR block, create the VPC, peer it, and install the routes. Calling the AWS and GCP SDKs was straightforward; the real piece of state was the CIDR ledger.
 
-## Report the boundary that failed
+Every allocation per region and account went through a single locked ledger rather than scanning live cloud VPCs, since cloud APIs lag behind in-flight provisioning and miss reserved blocks. New requests defaulted to `/24`, requiring justification for larger blocks like `/22`, because IPv4 space ran out faster than anything else.
 
-All of this pushes toward one idea: status shouldn't be a single "deployed" boolean. Placement, endpoint provisioning, routing, and discovery each report their own state. Then an operator can tell a healthy workload with a missing route apart from a missing workload behind a perfectly healthy load balancer.
+We also made releases conservative. A prefix was only returned to the pool once the VPC and all routes pointing at it were verified gone, because handing an in-use range to another team breaks live traffic.
 
-The separation pays off again during recovery. Rebuilding routing doesn't redeploy every workload. Replacing a VM doesn't force every consumer to learn a new IP. Moving replicas doesn't silently imply that traffic moved with them.
+AWS and GCP model VPC peering differently, so the API exposed a single `peer(src, dst)` call backed by cloud-specific adapters. Overlap checks rejected conflicts outright, route propagation was explicit rather than assumed, and the API returned the actual allocated CIDR since it could differ from a caller's suggestion. Tracking reservation, provisioning, and route propagation as distinct states also meant partial failures left clear state to clean up or resume.
 
-Each control loop makes one small, checkable claim: this workload is placed, this endpoint is provisioned, this route is observed, this name resolves. Reachability is all of those together, not any one of them.
+## Separate status per boundary
+
+Across all four systems, collapsing status into a single "deployed" flag hid where things broke. Keeping placement, load balancer provisioning, routing, and service discovery as separate checkable states meant an operator could immediately tell a healthy workload missing a route apart from a missing workload behind a working load balancer. It also kept recovery localized: rebuilding routes did not require redeploying pods, and rotating an EC2 instance did not require updating callers.

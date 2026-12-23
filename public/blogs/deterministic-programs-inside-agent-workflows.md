@@ -1,43 +1,39 @@
 ---
-title: "Taking the LLM Out of a Workflow's Last Mile"
+title: "Replacing an LLM Delivery Step With a Versioned Python Program"
 date: "2026-10-13"
-description: "I replaced a predictable integration step with a versioned Python program inside the agent runtime. Delivery ran with zero model calls. The hard parts were field precedence, permissions, and partial success."
+description: "Moving a deterministic post-investigation integration step out of an agent loop into a versioned Python executable inside our runtime: zero model calls, explicit field precedence, and handling partial failures."
 author: "Pranav Nedungadi"
 tags: ["Python", "Agents", "Integrations", "Reliability"]
 ---
 
-# Taking the LLM Out of a Workflow's Last Mile
+# Replacing an LLM Delivery Step With a Versioned Python Program
 
-By the time this step ran, the thinking was done. An agent had investigated, gathered evidence, and reached a conclusion. All that was left was mechanical: map the result onto known fields, create or link a case, send a configured webhook, and record the outcome.
+Once an agent finishes an investigation and produces a structured conclusion, the remaining work is usually mechanical: map accepted fields to a ticketing payload, create or link a case, optionally fire a webhook, and store the delivery result.
 
-Yet we were running that step through another reasoning loop. That added variance where we needed a contract. A severity label shouldn't change because a second agent phrased its interpretation differently. A webhook hostname shouldn't depend on whether a model remembered to strip the URL path.
+Originally, we ran that delivery step inside another LLM loop. That introduced variance where we wanted a fixed contract. Severity values occasionally drifted when rephrased by a second model call, and URL formatting depended on the model remembering to extract just the hostname.
 
-So I moved the last mile into a versioned Python executable that runs inside the same agent runtime. The investigation still uses an agent. Delivery takes the accepted result as data. In the validation runs, the delivery path made **no model calls at all**.
+I replaced that last-mile agent with a versioned Python executable running inside the same agent runtime. The investigation itself stays agent-driven, while delivery executes as deterministic code. In local validation runs, delivery completed with zero model calls.
 
-## Draw the line after the judgment
+## Keeping field precedence explicit
 
-The program doesn't redo the investigation. It uses the investigation's summary and severity first, and falls back to explicitly defined source fields only when those are missing.
-
-That precedence matters more than it looks. The raw event and the finished analysis can legitimately disagree, because the agent may have raised or lowered the severity based on what it found. If delivery recomputed severity from the raw event, it would quietly undo the investigation's conclusion.
+The delivery program takes the accepted investigation result as primary input and falls back to raw source-event fields only when the investigation result omits a field.
 
 ```mermaid
 flowchart TD
-    E[Evidence and source event] --> A[Agent investigation]
+    E[Source event + evidence] --> A[Agent investigation]
     A --> R[Accepted structured result]
-    R --> P[Program prepares validated payload]
-    E -. explicit field fallbacks .-> P
-    P --> C[Primary case operation]
-    C --> W[Optional webhook delivery]
-    C --> O[Record primary outcome]
-    W --> F[Finalize delivery result]
+    R --> P[Python delivery program]
+    E -. fallback fields only .-> P
+    P --> C[Create or link primary case]
+    C --> W[Optional webhook call]
+    C --> O[Record primary reference]
+    W --> F[Finalize delivery outcome]
     O --> F
 ```
 
-The handoff between agent and program needs a stable data shape. Without one, the program just becomes another interpreter of free-form prose.
+That ordering matters because the agent may intentionally upgrade or downgrade severity after reviewing evidence. Recomputing severity from the raw alert during delivery would silently overwrite the investigation's verdict.
 
-## Field transformations are just code
-
-One integration wanted a hostname rather than a full URL. That's a job for a URL parser, not string slicing:
+Small formatting rules also become ordinary unit-testable code instead of prompt instructions. For an integration that required a bare hostname instead of a full URL, `urlsplit` handles scheme, port, path, query, and lowercasing reliably:
 
 ```python
 from urllib.parse import urlsplit
@@ -46,47 +42,45 @@ source_url = "https://Example.test:8443/incidents/123?view=full"
 host = urlsplit(source_url).hostname  # "example.test"
 ```
 
-The scheme, port, path, and query are all gone, and the case is normalized. Parsing a URL isn't the same as being allowed to contact it, though. The caller still validates the scheme and the expected destination.
+Parsing the hostname still pairs with explicit scheme and destination validation before making an outbound call. Required fields that are missing fail upfront during payload preparation rather than letting a model guess a placeholder value.
 
-The other mappings were just as explicit: accepted investigation fields first, known raw fields second, defined severity conversions, and an opt-in flag for the secondary webhook. A missing required field fails during preparation. It doesn't become an invitation for a model to improvise.
+## Running inside the runtime's existing boundaries
 
-## Stay inside the runtime's boundaries
+Rather than importing provider SDKs or reading credentials directly, the Python program invokes integrations through the runtime's tool broker. That keeps permission checks, acting-user attribution, and audit traces on the same path as LLM-driven sessions.
 
-The program calls tools through the runtime's broker. It doesn't import credentials and hit providers directly. That keeps permissions, execution identity, and traces on the same path as the rest of the platform.
+Determinism on its own does not make an executable safe; code can still send bad payloads or bypass access controls if given direct network or credential access. Routing side effects through the broker keeps policy enforcement centralized while making the transformation logic inspectable in version control.
 
-Being deterministic doesn't make a program safe. It can deterministically send the wrong payload, or skip a policy check if you give it a side door. What you gain is that its transformations and its allowed side effects can be inspected.
+Each workflow pins a specific executable version. Publishing a new version affects new sessions without altering which version a historical session ran.
 
-The workflow also pins a specific executable version. Promoting a newer package affects future runs only. It never changes which code is associated with a historical session.
+## Handling partial success across two side effects
 
-## Partial success didn't go away
+Creating a case and sending a webhook are separate external calls. If case creation succeeds and the webhook fails, retrying the entire workflow from the top creates duplicate cases.
 
-Creating the case and sending the webhook are two separate side effects. If the case is created and the webhook fails, rerunning the whole workflow can create the case a second time.
-
-So the result has to keep the primary reference even when the secondary step fails. Conceptually:
+The delivery step therefore records each side effect's status separately so the primary reference is preserved even when secondary delivery fails:
 
 ```json
 {
-  "primary": {"status": "completed", "reference": "case-123"},
-  "delivery": {"status": "failed", "retryable": true}
+  "primary": { "status": "completed", "reference": "case-123" },
+  "delivery": { "status": "failed", "retryable": true }
 }
 ```
 
-A single `success: false` can't tell "nothing happened" apart from "the case exists, but the notification didn't go out." Those need very different recovery.
+Separating those states makes retry handling clear:
 
-Rate limits and transient server errors justify bounded retries at the delivery step. Invalid input and authentication failures need a person, not more attempts. A timeout is genuinely ambiguous: the remote side may have processed the request before the response got lost. Preventing duplicates there needs an idempotency key or a lookup against the destination. Taking the call away from an LLM doesn't buy you exactly-once delivery.
+- Rate limits and `5xx` responses on the webhook can retry with backoff without touching the already-created case.
+- Validation (`400`) and authentication (`401`/`403`) failures surface for human intervention instead of retrying blindly.
+- Request timeouts stay ambiguous because the remote server may have committed the mutation before the response dropped; preventing duplicates there requires an idempotency key or a lookup against the destination.
 
-## The first failures weren't about reasoning at all
+Moving the call from an LLM to Python removes formatting variance, not distributed-systems failure modes.
 
-During validation, one destination turned out to be an offline tunnel. Later attempts timed out at the broker. No amount of re-running the reasoning step could have fixed either one. Before retrying a mutation, you have to check that the destination is reachable with something that has no side effects.
+## What showed up during validation
 
-Once the test receiver was up, **four local workflow executions completed with HTTP 200 delivery**. I went through their traces: the expected provider lookup, case operation, webhook, and finalization all ran. The executable version matched the package I'd tested, and recorded usage showed zero model calls and zero goal evaluations for those runs.
+Early test runs failed for purely operational reasons: an offline tunnel at the target endpoint, followed by broker timeouts. Running a read-only reachability check before retrying mutating steps avoids wasting runs on unreachable receivers.
 
-One caveat I kept explicit is that the test receiver accepted anything. That proved payload construction and HTTP delivery. It didn't prove a real ticket got created in the downstream product. A green end-to-end test against a permissive receiver can still hide a schema error on the real destination.
+Once the test receiver was online, four local workflow executions completed with HTTP 200 delivery. Inspecting the traces confirmed the pinned package version ran the provider lookup, case operation, webhook, and finalization step, with zero model calls and zero goal-evaluation calls logged in usage records.
 
-## What changed, and what's still hard
+One important limit of that local test: the mock receiver accepted arbitrary JSON payloads. It verified payload construction, routing, and zero-LLM execution, not downstream schema enforcement in the real ticketing system.
 
-The delivery path no longer asks a model to make the same field decisions on every run. Its mapping rules can be tested directly against missing analysis, different source variants, malformed URLs, optional delivery, and transient failures.
+## Where the boundary belongs
 
-The runtime still owns admission, dependency resolution, permissions, scheduling, and durable outcomes. A pinned executable can still fail before it starts. A tool can still return an error inside a successful-looking transport envelope. External delivery still has partial success.
-
-The lesson was narrower than "replace agents with code." Keep the agent where the evidence needs judgment. Once a result has been accepted, stop asking another model to rediscover the delivery contract.
+Keeping the LLM focused on investigation and moving structured delivery into a versioned Python executable let us cover missing fields, malformed URLs, optional webhooks, and transient errors with fast unit tests. The runtime still owns admission, permissions, scheduling, and durable session state; taking the model out of the last mile simply stops paying for non-determinism after the judgment step is already done.

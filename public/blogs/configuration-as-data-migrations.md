@@ -1,102 +1,87 @@
 ---
-title: "The Database Migration Passed. The Images Were Still Missing."
+title: "When a Database Clone Leaves S3 Assets Behind"
 date: "2026-10-28"
-description: "24 cloned challenge configurations had valid rows and missing images, because the asset paths were keyed by database IDs. How I fixed the release, and why content needs to be treated as a graph that crosses object storage and rendering."
+description: "Cloning 24 challenge themes in PostgreSQL broke image rendering because S3 keys were derived from database IDs. How I repaired the assets, re-encoded mismatched formats, and tightened our content release checks."
 author: "Pranav Nedungadi"
 tags: ["Python", "PostgreSQL", "S3", "Deployment", "Architecture"]
 ---
 
-# The Database Migration Passed. The Images Were Still Missing.
+# When a Database Clone Leaves S3 Assets Behind
 
-We had cloned a batch of content configuration into new database rows. The migration succeeded. The rows existed, every foreign key was valid, and the new challenges pointed at the right themes. The images and audio those challenges needed were nowhere to be found.
+We cloned 24 challenge configurations into new rows in our staging database. The Alembic migration finished cleanly, all foreign keys lined up, and the new rows pointed at valid cloned theme IDs. When we opened the challenges, the question images and audio were missing.
 
-Once I followed the path-building code, the cause was obvious. The asset keys in object storage contained the database theme ID. Cloning a theme gave it a new ID, and nothing about that SQL operation copied the files stored under the old one.
-
-The database held a complete graph of rows and an incomplete graph of content. The migration tool couldn't have caught that, because the missing piece lived outside anything it could see.
-
-## The reference was hiding in a path
-
-Here's a simplified version of the layout:
+Looking at the asset loader showed why right away. The database did not store S3 URLs for those files; the application constructed each S3 key from the row's `theme_id`:
 
 ```text
-database:
-  theme 73  -> source questions
+PostgreSQL:
+  theme 73  -> original questions
   theme 290 -> cloned questions
 
-object storage:
+S3:
   themes/73/question.png
-  themes/290/question.png  [missing]
+  themes/290/question.png   (missing)
 ```
 
-No column stored a URL from the cloned row to the source object. The application derived the expected key from the new ID at render time. A foreign-key check has no way to notice that a derived file doesn't exist.
-
-Different activity types made it more interesting. Some expected one image, some an ordered series of question images, and some audio under a different prefix entirely. A generic database copy knew about none of those dependencies.
+Cloning rows in SQL minted new IDs (`287` through `310`), so every derived key pointed at an empty path in object storage. Because nothing in Postgres referenced the bucket, schema validation and foreign-key constraints passed without complaint. Different activity types also used different key layouts (single images, ordered multi-question image paths, and separate audio prefixes), so a generic table clone knew nothing about the files behind the rows.
 
 ```mermaid
 flowchart TD
-    C[Clone content configuration] --> D[New theme IDs]
-    D --> Q[Question rows reference new IDs]
-    D --> K[Renderer derives new object keys]
-    O[Objects under source IDs] -. not automatically copied .-> K
-    K --> M[Missing asset at render time]
-    X[Copy and validate asset dependencies] --> K
-    K --> R[Render final artifact]
+    C[Clone theme rows in SQL] --> D[New theme IDs created]
+    D --> Q[Question rows point to new IDs]
+    D --> K[App derives S3 keys from theme_id]
+    O[Source files under old IDs] -. not copied by SQL .-> K
+    K --> M[404 during render]
+    X[Copy and verify S3 assets] --> K
+    K --> R[Rendered output]
 ```
 
-The renderer was where the problem surfaced, but it wasn't the renderer's job to invent missing content. This was a release problem.
+## Copying the objects and catching a format mismatch
 
-## Copying the files wasn't enough
+I mapped each of the 24 cloned themes back to its source theme, derived the expected destination keys per activity type, and copied the missing files in S3.
 
-I traced the expected keys for every cloned configuration and copied the missing objects over from their source themes. **24 cloned challenge configurations** were affected.
+Two of the cloned themes hit a second issue: the source theme stored `.jpg` files, while the cloned destination path expected `.png`. Copying JPEG bytes to a `.png` key makes `HEAD` and `GET` return `200 OK`, even though the file is still a JPEG. Browsers often sniff magic bytes and render it anyway, while stricter image pipelines and downstream encoders fail on the format mismatch. Those files had to be decoded and re-encoded as real PNGs before uploading.
 
-Then it got trickier. Some of the source images were JPEGs, while the destination contract expected PNGs. Copying JPEG bytes to a `.png` key makes the file exist without making it a PNG. Those images had to be decoded and re-encoded, not renamed.
+Checking only that an S3 object exists at the target key is not enough; the bytes and content type also have to match what the consumer expects.
 
-A browser might sniff the bytes and display it anyway, but other consumers rely on the content type, the extension, or a stricter decoding library. "Storage returned 200" isn't a format check. So the dependency check has two levels: does the object exist at the expected key, and does it actually contain what the consumer expects?
+## Limits of config-as-migrations
 
-## Promoting configuration is narrower than copying a database
-
-The same product kept activity definitions and progression rules in database tables. We promoted an explicit allowlist of those configuration tables through generated Alembic data migrations. That made database-driven behavior reviewable, without dragging development users or operational history into production.
-
-The flow looked like this:
+In the same backend, game definitions, progression rules, and frontend config flags live in PostgreSQL. We promote them from staging to production by diffing an allowlist of configuration tables and generating reviewable Alembic data migrations:
 
 ```text
-compare allowed configuration tables
-  -> generate a migration
-  -> review the operations
-  -> rehearse against the target schema
-  -> deploy with the release
+diff allowlisted config tables
+  -> generate Alembic data migration
+  -> review generated ops
+  -> test against target schema revision
+  -> ship with the release
 ```
 
-Both environments need to be on the expected schema revision before you compare. Stable identities and foreign-key ordering matter. Environment-specific values, like credentials or infrastructure endpoints, have to stay out of the portable diff.
+That workflow works well for keeping database-driven config under version control without leaking test users or runtime rows into production, provided both environments are on the same schema revision and environment-specific values stay out of the diff.
 
-Even a perfect configuration migration can't copy dependencies it doesn't model, though. The missing images showed exactly where "configuration = the rows in the allowlist" stopped being true.
+The missing assets showed where that boundary stops. A data migration only captures rows inside the database; any external file whose key is computed from a database ID has to be copied and verified alongside the migration.
 
-## Rendering is one more boundary
+## Rendering and publication boundaries
 
-These challenges ended up as shareable images. Results were turned into visual cards through templates, a headless browser, and object storage. I treated that as a backend pipeline, not a screenshot utility, because each stage can fail on its own:
+After a user completes a challenge, the backend renders a shareable card from Jinja templates using a headless browser and uploads the resulting image to S3. That pipeline has its own failure modes on top of missing inputs:
 
-- A browser will happily capture HTML with a broken image in it.
-- An upload can succeed while the application never saves the object reference.
-- A row marked *ready* only means something if the referenced object can be retrieved and contains the right thing.
+- A headless browser will exit `0` and save a screenshot that contains a broken image icon.
+- An S3 upload can succeed while the database update storing the key fails, leaving an orphaned object and a stuck row.
 
-A few rules came out of that:
+Three rules kept that pipeline predictable:
 
-- **Persist stable object keys, not signed URLs.** Signed URLs expire. They're delivery credentials, not identities. A retryable job should request a fresh URL, not carry a dead one in its payload.
-- **Treat the renderer's network access as server access.** An image URL in a template becomes a request from inside your infrastructure. Restricting the browser to the asset origins and font hosts the pipeline needs stops a content field from becoming an SSRF path. Escaping HTML and restricting network access are separate protections, and you need both.
-- **Let status reflect publication.** "Ready" means the stored object and the saved reference agree, not that a rendering subprocess exited with code 0.
+1. **Store object keys, generate signed URLs on read.** Signed URLs expire (12 hours by default here), so persisting them in DB columns or retryable job payloads causes delayed jobs to fail with expired signatures.
+2. **Restrict network access inside the headless browser.** Any URL rendered inside an HTML template triggers an outbound request from inside our infrastructure. Locking the renderer's network requests to allowed asset origins and font hosts prevents untrusted content fields from becoming an SSRF vector, in addition to normal HTML escaping.
+3. **Mark a record ready only after both storage and DB agree.** Process exit code `0` means the browser finished, not that the uploaded object is readable and linked to the record.
 
-## Validate from the consumer backward
+## Release checks from the consumer backward
 
-For the affected content, I checked every derived destination key and repaired the missing objects, including the format conversions. The broader check I'd keep for every release starts from what the user will actually load and works backward:
+For the 24 cloned challenges, verifying every derived S3 key and re-encoding the mismatched JPEGs fixed the release. Going forward, checking content releases from what the client loads backward catches gaps across all three layers:
 
-| Boundary | Check |
+| Layer | What to verify |
 | --- | --- |
-| Configuration | Expected rows, relationships, and schema revision |
-| Asset references | Every derived key resolves |
-| Asset bytes | Expected media format and usable content |
-| Rendering | Required assets appear in a real artifact |
-| Publication | Saved reference resolves to the published object |
+| Database config | Schema revision, allowlisted rows, and foreign keys |
+| Object keys | Every derived S3 path resolves to an object |
+| Asset format | File bytes match expected media format (not just extension) |
+| Rendered output | Required images load cleanly in the generated artifact |
+| Publication state | Stored key in DB matches a readable object in S3 |
 
-A content manifest would make more of this explicit. I didn't need one to diagnose this incident, because following the path-building code was enough to see why the SQL clone hadn't cloned the content.
-
-I didn't take the lesson to be "make the migration tool responsible for everything." It was to stop calling a release done at the last database boundary when the content still has to make it through object storage and rendering before a user can see it.
+Database migrations are still the right tool for promoting relational config, but a content release is only complete once its derived storage objects and rendered outputs are verified too.

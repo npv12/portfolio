@@ -109,7 +109,6 @@ const Mermaid = ({ graph }: MermaidProps) => {
           },
           flowchart: {
             useMaxWidth: false,
-            htmlLabels: true,
             padding: 10,
             nodeSpacing: 34,
             rankSpacing: 42,

@@ -1,97 +1,87 @@
 ---
-title: "Compacting an Agent Is Easy. Keeping It Compacted Is Not."
+title: "Making Agent Context Compaction Survive Restarts"
 date: "2026-09-10"
-description: "Our agent summarized its history, fit back into context, and then reloaded the full transcript on the very next turn. How I turned compaction into a durable checkpoint that survives restarts."
+description: "Why our first context compactor summarized the same history on every turn, and how turning compaction into a persisted checkpoint with a durable transcript boundary fixed it."
 author: "Pranav Nedungadi"
 tags: ["Python", "Agents", "Persistence", "Architecture"]
 ---
 
-# Compacting an Agent Is Easy. Keeping It Compacted Is Not.
+# Making Agent Context Compaction Survive Restarts
 
-The first version of compaction worked perfectly, for exactly one turn.
+Our first version of context compaction worked for exactly one turn. When a long-running session approached the model's context limit, the compactor summarized the older messages and the next model call succeeded. As soon as that turn ended and the next turn started, the transcript loader read the session back from disk, loaded the entire original history again, hit the limit again, and paid to summarize the exact same prefix a second time.
 
-The agent hit its context limit, summarized the old history, and the next model call went through. Then the turn ended. The next turn started, the transcript loader read the session from disk, and it loaded the entire original history again. The conversation was oversized again, so it got summarized again. Each new turn paid to compact the same prefix.
+The summary prompt was fine. The bug was that compaction only mutated an in-memory message list and never recorded where the summary sat in the persisted transcript.
 
-A better summary prompt wouldn't have fixed this. The bug was a storage question nobody had answered: **which part of the transcript has this summary replaced?**
+## Separating audit history from active context
 
-After that, I stopped treating compaction as a text transformation. It's a checkpoint in an execution system, and it has to survive the same restarts everything else does.
+A long-lived agent session needs two different views of its history:
 
-## There are two histories
+- **Full trace:** an immutable record of every message, tool call, and tool output for debugging and audit.
+- **Active context:** the bounded working set sent to the model on the next turn.
 
-A session really has two histories, and they want opposite things.
-
-- **The full trace** is an audit record. It should keep every tool call and result, enough to reconstruct exactly what happened.
-- **The active context** is a working set. It can't keep every byte forever.
-
-Truncate the trace to save context and you destroy evidence. Reload the whole trace as context and you undo compaction. So the design keeps both: a compacted checkpoint, plus whatever arrived after it.
+Deleting old entries from the transcript saves tokens at the cost of losing audit evidence. Reloading the entire transcript on every turn undoes compaction. Storing a compaction checkpoint alongside the append-only trace lets the loader reconstruct active context from the boundary forward:
 
 ```text
-active context = checkpoint + events after checkpoint boundary
+active context = latest checkpoint + events recorded after checkpoint boundary
 ```
-
-The checkpoint is more than prose. It also records where the boundary sits and the operational state the next turn needs.
 
 ```mermaid
 flowchart TD
-    T[Durable transcript] --> L[Transcript loader]
-    C[Checkpoint and boundary] --> L
-    L --> W[Summary plus recent events]
-    W --> M[Model invocation]
-    M --> E[New events and tool results]
+    T[Append-only transcript] --> L[Transcript loader]
+    C[Persisted checkpoint + boundary] --> L
+    L --> W[Summary + retained state + recent events]
+    W --> M[Model call]
+    M --> E[New events and tool outputs]
     E --> T
-    W --> P{Context pressure?}
-    P -->|Yes| S[Summarize old prefix]
+    W --> P{Over context threshold?}
+    P -->|Yes| S[Summarize older prefix]
     S --> C
 ```
 
-The edge that matters is **checkpoint → loader**. My original compactor only rewrote an in-memory message list, so nothing changed for the next worker that loaded the session.
+The missing piece in our first implementation was the edge from the persisted checkpoint back into the transcript loader. Once the loader starts from the latest boundary, restarting a worker or resuming a session hours later picks up the already-compacted state instead of replaying old history.
 
-## Shrink tool output before you summarize it
+## Offloading large tool outputs before summarizing
 
-A lot of context pressure doesn't need a model call to fix. A tool returns a huge query result, or a log file that turns out to be one enormous JSON line. Keeping all of it inline spends context on data the agent may never look at again.
+Before reaching for an LLM summary, most context bloat comes from big tool outputs: SQL result sets, raw API responses, or minified single-line JSON logs that the agent inspects once and never needs inline again.
 
-So I split the stored result from what goes inline. The full output becomes a retrievable artifact. The context gets a bounded preview and a reference to that artifact. The cap is on bytes as well as lines, because one line can be bigger than the whole preview budget.
+We separated what gets stored on disk from what stays inline in the prompt. Every full tool output is saved as a retrievable artifact, while the prompt keeps a bounded preview and a pointer to the artifact. Bounding previews by both byte size and line count matters because a single line of minified JSON can exceed the entire preview budget on its own.
 
-Older results can then be swapped for references while recent ones stay inline. That's far cheaper than asking a model to keep re-describing a database dump. It isn't free: it costs storage and the occasional re-read, and a reference is only useful if the agent still has the tool and permission to fetch it.
+During a turn, older tool results can be replaced with short references to their files on disk while keeping the most recent results inline. That reclaims context without spending tokens on a summarizer call. The trade-off is extra storage and an occasional follow-up read if the agent needs an old output again, which also assumes the agent still has the tool and permission to open that artifact.
 
-## Keep what a summary can't infer
+## Preserving execution state alongside the prose summary
 
-A summary can describe the task accurately and still drop the things the next turn depends on: the instructions of a skill the agent invoked, the tools it loaded through discovery, the file it was about to edit.
+A text summary can capture what the agent was working on and still cause the next turn to fail if it drops concrete runtime state: instructions from a loaded skill, schemas fetched through tool discovery, or the exact file path the agent was editing.
 
-Those aren't conversation. They're execution dependencies. If you leave them to the summarizer, the next turn works only when the summarizer happened to mention them.
+Instead of hoping the summarizer remembers to mention those details, we structured the compacted working set into three explicit parts:
 
-So the retained context has three parts:
-
-| State | Why retain it? |
+| Component | What it carries |
 | --- | --- |
-| Task summary | Current objective, decisions, unresolved questions |
-| Operational state | Loaded instructions and relevant execution resources |
-| Recent events | Exact inputs and outputs near the next action |
+| Task summary | Goal, decisions already made, open questions |
+| Operational state | Active skill instructions and loaded execution resources |
+| Recent suffix | Exact recent messages and tool calls |
 
-The recent suffix also has to keep tool calls paired with their results. If you split a call from its result, the model API can reject the conversation even though the text reads fine.
+The recent suffix also has to cut cleanly between tool call/result pairs. Slicing right between a tool-use block and its tool-result block causes model APIs to reject the next request with a malformed conversation error.
 
-## Publish the summary and the boundary together
+## Publishing the summary and boundary atomically
 
-Suppose the compactor has summarized events through number 800. It writes the summary, then crashes before recording 800 as the new boundary. The loader now pairs the new summary with the old boundary and replays those events twice.
+Writing the summary and advancing the boundary as two separate file writes creates two failure windows if a worker crashes in between:
 
-The opposite order is worse. If the boundary advances before the summary is durable, you skip history that was never summarized.
+- If the summary is written first and the boundary does not update, the next load pairs the new summary with the old boundary and duplicates all the summarized events.
+- If the boundary advances before the summary finishes writing, the next load silently skips history that was never summarized.
 
-The summary and the boundary have to become visible as one unit. In a database, that's a transaction. With file-backed storage, a versioned checkpoint manifest can name the summary artifact and the boundary together, so the loader can tell a published checkpoint from a half-written one. Two plain file writes in a row don't give you that.
+Both have to become visible together. In a relational database, that is a single transaction. On file-backed storage, writing a versioned checkpoint manifest that references the summary file and boundary index together (and publishing it atomically) ensures the loader either sees the complete new checkpoint or falls back cleanly to the previous one.
 
-## The test that actually catches it
+## Testing compaction across a full reload
 
-A compaction test that only inspects the current message list would have passed against my broken version. The test I care about goes through a restart:
+Unit tests that only assert on the in-memory list returned by the compactor passed on our broken first version. The test that actually catches persistence bugs runs through a restart:
 
-1. Build a transcript long enough to trigger compaction.
-2. Persist a checkpoint and its boundary.
-3. Throw away the in-memory context.
-4. Load the session through the normal restart path.
-5. Confirm the old prefix wasn't replayed and the recent suffix appears exactly once.
+1. Seed a transcript long enough to trigger compaction.
+2. Run compaction and persist the checkpoint and boundary.
+3. Discard all in-memory state.
+4. Reload the session through the production transcript loader.
+5. Verify the compacted prefix is absent and the recent suffix appears once with valid tool call/result pairs.
+6. Append a new event, reload again, and confirm the same prefix is not re-summarized.
 
-Then append another event and reload again. The checkpoint should still hold without summarizing the same prefix a second time.
+One other operational check we added was comparing our internal token-pressure estimate against the prompt token counts reported by the provider. Character-based heuristics (`len // 4`) are cheap triggers, but they can drift far from real billed tokens on structured payloads. Checking both stops rough estimates from triggering unnecessary compactions or hiding real prompt growth.
 
-One more thing I watch now is pressure estimates. A rough character-based estimate is fine as a trigger, but it isn't what the provider bills. I've seen our internal estimate disagree badly with the token counts the provider reported. Comparing the two stops "context is huge" from becoming the explanation for every expensive run.
-
-## What this does and doesn't solve
-
-Compaction still loses detail, and artifact references still cost extra reads. Persistence doesn't fix either of those. What it fixes is narrower and more important: once the system has paid to replace a prefix, the next turn actually starts from that replacement.
+Compaction still trades away fine-grained detail from older turns, and offloading tool results adds occasional file reads. Persisting the checkpoint and boundary fixes the narrower problem underneath: once you pay to compact a prefix, the next worker actually uses it.

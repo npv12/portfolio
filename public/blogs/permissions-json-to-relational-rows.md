@@ -1,49 +1,47 @@
 ---
-title: "Migrating Agent Permissions Without Granting Anything New"
+title: "Migrating Agent Permissions From JSON Blobs to Relational Rows"
 date: "2026-10-24"
-description: "I moved agent permissions from a JSON blob into role-backed relational rows. The insert was easy. The real work was making sure no agent gained or lost a single permission across backfill, every writer, version snapshots, and rollback."
+description: "Moving agent permissions out of JSON documents into role-backed PostgreSQL tables without changing effective access across backfill, all write paths, version snapshots, and rollback."
 author: "Pranav Nedungadi"
 tags: ["Django", "PostgreSQL", "RBAC", "Migrations"]
 ---
 
-# Migrating Agent Permissions Without Granting Anything New
+# Migrating Agent Permissions From JSON Blobs to Relational Rows
 
-Our agent definitions kept their permissions inside a JSON configuration document. That was fine while a definition was the only thing anyone managed policy on. Role-backed permissions changed that. A definition would now reference a role, and the role would own rows describing each grant and denial.
+Originally, each agent definition stored its permissions inside a JSON configuration blob. That worked while permissions were edited one definition at a time. When we moved to role-backed RBAC, definitions needed to reference a role whose relational rows represented every grant and denial.
 
-The obvious migration was to parse the JSON and insert rows. That part was easy. The rest of the work came from one requirement: after the migration, **every agent must be able to do exactly what it could do before.** No new access and no lost restriction. Several JSON values carried meanings that a tidier relational schema could have erased without anyone noticing.
+Parsing the JSON and inserting rows was straightforward. The hard requirement was zero behavior change: after the migration, every existing agent had to have the exact same effective permissions as before. Several subtle JSON conventions could easily be flattened or lost by a naive relational schema.
 
-## Design the columns around the distinctions that matter
+## Edge cases that had to survive the schema change
 
-A permission wasn't always a resource name plus an allow flag. Tool rules could carry deny patterns or limits. Memory and skill access could be scoped. SQL permissions grouped tables by database. Path grants carried access levels.
+Permissions covered multiple resource families: tool rules with deny patterns and limits, scoped memory and skill access, SQL table permissions grouped by database, and filesystem path grants with access levels.
 
-Before designing a single column, I wrote down every distinction that had to survive the move:
+Before writing migrations, I listed every semantic distinction in the JSON policy that could change effective access if collapsed:
 
-| Distinction | Why collapsing it is dangerous |
+| Distinction | Risk if flattened |
 | --- | --- |
-| Missing policy versus empty grants | One may activate defaults; the other may allow nothing |
-| Null scope versus an empty name | They can represent different resource selections |
-| Exact tool name versus wildcard | They authorize different sets of future tools |
-| Allow versus explicit deny | Dropping a deny can widen effective access |
-| Stored order versus arbitrary row order | Reconstruction must not depend on database return order |
+| Missing policy vs empty grants | Missing may apply defaults; empty may deny everything |
+| `NULL` scope vs empty string `""` | Represented different resource selections in existing policy |
+| Exact tool name vs wildcard | Wildcards authorize future tools matching the pattern |
+| Allow vs explicit deny | Dropping a deny widens access |
+| Stored list order vs table order | Reconstructed policy must stay deterministic across queries |
 
-Each sentinel's meaning comes from the policy schema, not from what a database column conventionally means. `NULL` and `""` look interchangeable in a migration script, and in this policy they meant different things.
+In SQL migrations it is easy to normalize `NULL` and `""` together or treat absent keys as empty lists. Here those sentinels meant different things to the policy evaluator, so the schema and converters had to preserve each one explicitly.
 
-## One normalized form to compare against
+## Verifying the backfill with round-trip equivalence
 
-The backfill turned a normalized policy into rows, rebuilt a policy from those rows, and refused to continue unless the two matched:
+Rather than trusting row counts, the backfill normalized each stored JSON policy, converted it to relational rows, reconstructed the policy back from those rows, and aborted if the reconstructed policy did not match the normalized original:
 
 ```mermaid
 flowchart TD
-    J[Stored permission JSON] --> N[Normalize supported policy]
+    J[Stored JSON permissions] --> N[Normalize policy]
     N --> R[Build role permission rows]
-    R --> B[Reconstruct policy]
-    N --> Q{Equivalent policies?}
+    R --> B[Reconstruct policy from rows]
+    N --> Q{Exact match?}
     B --> Q
-    Q -->|Yes| W[Persist migrated relationship]
-    Q -->|No| F[Stop migration]
+    Q -->|Yes| W[Commit role link and rows]
+    Q -->|No| F[Abort migration]
 ```
-
-The core of it is short (the function names here describe the steps, not the real API):
 
 ```python
 policy = normalize_permissions(stored_permissions)
@@ -52,34 +50,30 @@ restored = rows_to_permissions(rows)
 assert restored == policy
 ```
 
-That round-trip assertion catches omissions across every permission family at once, which row counts never would. It isn't enough on its own, though, because two converters can share the same bug. I added independent cases for wildcards, explicit denies, null versus empty scopes, SQL grouping, and ordering. Duplicates needed a deliberate decision too. Accepting duplicates in JSON and rejecting them as rows is a behavior change, even when the new constraint is the sensible one.
+Round-trip checks catch dropped fields across every permission family at once. Because a shared bug in both converters could still pass a round-trip check, I paired it with explicit test cases covering wildcards, explicit denies, `NULL` vs `""` scopes, SQL database grouping, ordering, and duplicate entries (deciding explicitly how duplicates present in legacy JSON should map onto unique relational constraints).
 
-## The backfill wasn't the only writer
+## Moving the write boundary instead of patching one editor
 
-This is where a simple migration turns into a real project. Definitions could be edited through the management API, by agent tools, through imported bundles, through inherited configuration from a parent tenant, and through version restore. Some code paths also read the JSON directly, for example when exporting a definition or creating a session snapshot.
+Backfilling existing rows was only part of the migration. Definitions could be modified through multiple entry points: management HTTP APIs, agent builder tools, archive imports, parent-to-child tenant inheritance, and version restore. Other paths read the JSON directly when exporting bundles or creating session snapshots.
 
-Moving only the main editor would have left two policy stores with different readers.
+Updating only the primary management API would have left two drifting sources of truth. Instead, I moved the write boundary centrally: updating the role, replacing its permission rows, and saving the remaining non-permission definition fields all run inside a single transaction. All readers go through one reconstruction path that merges row-backed permissions with the rest of the definition.
 
-So I moved the write boundary itself. Updating the role, replacing its permission rows, and saving the rest of the definition all happen in one transaction. All reads go through a single reconstruction path that combines the row-backed permissions with the non-permission settings.
+Historical version snapshots needed special handling. When exporting or inspecting an older version of a definition, it must never merge in the live role's current rows; otherwise viewing last month's version silently shows today's permissions.
 
-Version snapshots needed extra care. An old version of a definition must never be "completed" using the live role's current rows. If it were, exporting last month's version would silently include today's permissions.
+## Staged rollout and replayable migrations
 
-## Staged schema change, visible deploy window
+Because database migrations run while older application pods are still serving traffic, the schema change shipped in stages: add the nullable role foreign key, backfill and switch reads/writes, and only enforce `NOT NULL` and remove the legacy JSON field once old code is gone. During that deploy window the legacy column stayed in place on a defined retirement plan rather than remaining an indefinitely dual-written copy.
 
-The new relationship went in as nullable, then got backfilled, then was constrained as required. Those are separate steps because a migration and an application rollout don't happen at the same instant. Old code can still be running after the new columns exist.
+Data migrations also had to stay replayable in Django. Historical migration models skip current model `save()` hooks, and importing live application validators into a migration breaks old migrations whenever validators evolve later. Keeping a frozen copy of the conversion helper inside the migration was deliberate so future refactors cannot break historical replays.
 
-The legacy JSON stayed around temporarily to cover that window. It had a declared purpose and was always meant to go away. A second independently editable copy of policy can't be allowed to linger forever.
+## Avoiding silent data loss on rollback
 
-The migration also had to be replayable. Historical models skip today's save hooks, and conversion logic used by a migration shouldn't change whenever a live validator changes. That's one of the rare cases where a frozen copy of a helper is the right call and not just duplication.
+Once live traffic starts editing relational permission rows, the legacy JSON column goes stale immediately. A reverse migration that only drops the role relationship restores the old schema while silently discarding every permission edit made after rollout, which could restore an old broad grant or drop a newly added restriction.
 
-## Rollback had a hidden data-loss path
+To keep rollback safe, the reverse migration reconstructs current permissions from the relational rows back into the legacy JSON column before removing the relational link. That worked because the policy vocabulary stayed equivalent in both representations; once a relational model gains features the old JSON cannot express, rollback needs an explicit cutoff instead.
 
-Once the application starts editing permission rows, the old JSON is stale. A reverse migration that just drops the new relationship restores the schema and throws away every policy edit made since rollout. Depending on the edit, that could bring back an older, broader grant or quietly remove a restriction someone had just added.
+## Leaving running sessions untouched
 
-So the reverse migration rebuilds the current permissions back into the legacy document before deleting anything relational. That only worked because I kept the policy vocabulary the same. If the new model had concepts the old one couldn't express, rollback would have needed an explicit limit instead.
+Changing how permissions are stored did not change runtime session semantics. Active sessions keep the configuration snapshot captured when they started; newly created sessions receive the reconstructed policy in their snapshot, while running sessions continue unchanged.
 
-## Storage changed, session policy didn't
-
-Moving permissions into role rows doesn't mean running sessions should read the latest role on every turn. Sessions in this runtime keep a snapshot of their execution configuration. New sessions get the reconstructed policy in their snapshot, and existing sessions aren't rewritten just because storage moved.
-
-The acceptance bar was about meaning, not cosmetics. The same definition reconstructs the same policy. Old versions stay old. A rollback keeps every edit made after rollout. A smaller JSON document was never evidence for any of them.
+The migration was complete once every definition reconstructed identical permissions, historical versions stayed frozen, and rolling back preserved post-rollout edits.

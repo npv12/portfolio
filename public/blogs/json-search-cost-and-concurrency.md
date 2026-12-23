@@ -1,41 +1,37 @@
 ---
-title: "A JSON Search That Returned the Right Rows and Scanned the Wrong Data"
+title: "Debugging Full-Text JSON Search Across PostgreSQL and Apache Doris"
 date: "2026-10-13"
-description: "One search box over investigation JSON, two SQL engines, and three separate problems: rendered-row semantics, a tenant filter the optimizer didn't push into the scan, and PostgreSQL behavior under concurrent load."
+description: "Adding substring search over investigation JSON across PostgreSQL and Apache Doris: matching visible rows, fixing a correlated subquery that skipped tenant pruning, and measuring concurrent load."
 author: "Pranav Nedungadi"
 tags: ["SQL", "PostgreSQL", "Apache Doris", "Performance"]
 ---
 
-# A JSON Search That Returned the Right Rows and Scanned the Wrong Data
+# Debugging Full-Text JSON Search Across PostgreSQL and Apache Doris
 
-The request was reasonable. Users wanted to search inside an investigation's JSON, not just its title. The identifiers they remembered, like an IP address, were already stored there. Nobody should need to know which nested field holds the value they're looking for.
+Users wanted the investigation list search bar to match values inside the investigation JSON payload (things like an IP address or hostname), not just the title. The quick version was casting the JSON column to text and running `LOWER(...) LIKE '%needle%'`.
 
-The first implementation looked reasonable too: cast the JSON to text and run a case-insensitive substring match. Things got complicated when that one predicate met a multi-tenant list endpoint with grouped rows, two database engines (PostgreSQL and a columnar store), and separate page and count queries.
+Once that predicate landed inside our multi-tenant list endpoint, three issues showed up: grouped rows stopped matching what users saw on screen, Apache Doris scanned across tenants even though the SQL had a tenant join predicate, and PostgreSQL collapsed under concurrent load even though single-query memory looked fine.
 
-I came out of it with a real query-plan fix, a clearer search contract, and a set of benchmarks that told me something less comfortable: arbitrary substring search over JSON wasn't cheap enough to switch on without limits.
+## Matching what the list actually shows
 
-## The list is a projection, not a table
+An investigation can have multiple execution runs over time. The list endpoint shows only the latest relevant execution, groups related items under a parent row, and loads child rows on expand.
 
-An investigation can have several executions. The list shows the newest relevant one, collapses related rows, and reveals children only when you expand a parent.
-
-Search has to respect that. If an *old* execution mentions an IP address but the one on screen doesn't, matching on the old JSON produces a row that seems to have nothing to do with your query. If a child matches, its parent needs to stay visible, but expanding the parent shouldn't dump every unrelated child.
-
-The page, the total count, group membership, and ancestor visibility all have to follow the same rule. Each branch of the SQL can be individually correct while the endpoint as a whole is inconsistent, because the branches disagree about what a row *means*.
+When search ran against all execution rows instead of the represented one, an older run containing an IP address could pull an investigation into the results even though the visible execution did not mention it. Grouped rows had the same issue: if a child matched, its parent needed to stay visible, while expanding that parent still had to respect the search filter instead of returning unrelated siblings.
 
 ```mermaid
 flowchart TD
-    R[Execution rows] --> D[Choose represented execution]
-    D --> S[Apply search to represented data]
-    S --> G[Resolve matching groups and children]
+    R[Execution rows] --> D[Select represented execution]
+    D --> S[Apply search filter]
+    S --> G[Resolve visible parents and matching children]
     G --> P[Sort and paginate]
-    G --> C[Count matching visible rows]
+    G --> C[Compute total count]
 ```
 
-That's the logical order. The optimizer can execute it however it likes, which turned out to matter.
+Page results, total counts, group membership, and child expansion all had to share that exact definition of a matching row. Writing the count query with a slightly looser shortcut made pagination totals disagree with the rows rendered on the page.
 
-## A tenant filter that was correct and still too slow
+## Tenant isolation vs tenant pruning in Apache Doris
 
-The columnar store keeps many tenants in shared tables. One expensive subquery had exactly the right tenant condition:
+In our shared-table Apache Doris deployment, the search check lived inside a correlated `EXISTS` subquery:
 
 ```sql
 EXISTS (
@@ -47,48 +43,40 @@ EXISTS (
 )
 ```
 
-Logically, that can never return another tenant's data. Physically, the engine planned the correlation as a semi-join and didn't push the tenant condition down into the scan. So it could serialize and search JSON for a much larger population before the join threw the irrelevant rows away.
+Logically, that query cannot leak data across tenants because `e.tenant_id = visible.tenant_id` binds it to the outer row. In the physical plan, however, Doris turned the correlation into a semi-join and did not push `tenant_id` down into the `executions` table scan. As a result, Doris could cast and scan JSON rows from other tenants before discarding them at the join.
 
-The fix was to repeat the already-authorized tenant set inside the subquery, so the scan gets its own predicate:
+Repeating the server-authorized tenant list directly inside the subquery fixed the scan plan:
 
 ```sql
 AND e.tenant_id IN ('tenant_a', 'tenant_b')
 ```
 
-That set is bound from server-side authorization, never taken from the browser. And I didn't trust the SQL text alone. I checked the scan predicates in the plan to confirm the restriction actually reached the scan. Adding a condition to a query doesn't prove the optimizer used it where you hoped.
+The tenant list comes strictly from server-side authorization, never from request parameters. Checking `EXPLAIN` confirmed the `tenant_id` predicate moved into the scan predicates on `executions`. Keeping the query logically isolated across tenants is separate from ensuring the optimizer prunes other tenants before touching disk and CPU.
 
-That gave me a distinction I keep using: **tenant isolation protects the result; tenant pruning limits the work needed to produce it.** A multi-tenant query needs both.
+## Benchmarking the PostgreSQL path
 
-## PostgreSQL told a different story
+PostgreSQL ran the same endpoint for tenants not on Doris, so I ran local benchmarks to see how `CAST(jsonb AS text) ILIKE` behaved on realistic payloads.
 
-The PostgreSQL path needed its own numbers, so I built a local benchmark. The first dataset had **50,000 rows** generated from a handful of real document shapes. Serialized JSON averaged about 14 KB, peaked around 30 KB, and came to roughly 669 MiB of text in total.
+The first dataset had 50,000 rows built from real investigation document shapes: roughly 14 KB average per JSON payload, up to ~30 KB peak, about 669 MiB of serialized text total.
 
-Warm-cache substring scans, for both all-match and no-match terms, took about **5.6–5.8 seconds**. Four concurrent no-match scans each took about 6–6.4 seconds. Anonymous memory rose by only tens of MiB, with no OOM.
+On a warm cache, single scans took 5.6 to 5.8 seconds for both matching and non-matching terms. Four concurrent non-matching scans took 6.0 to 6.4 seconds each. Process memory only increased by tens of MiB, so PostgreSQL was not buffering the whole serialized corpus in RAM, and it did not OOM. It was still saturating CPU and read bandwidth to serialize and scan every row.
 
-That ruled out one fear: the scan wasn't holding the whole serialized corpus in memory. It didn't make the endpoint safe. JSON serialization still burns CPU and read bandwidth.
+Scaling up to a workload closer to the real list endpoint made the bottleneck obvious:
 
-Then I scaled up to something closer to the real endpoint:
-
-| Experiment | Observed result | Important limit |
+| Benchmark | Observed timing | Scope and caveats |
 | --- | --- | --- |
-| 50,000 rows, simple scan | About 5.6 to 5.8 seconds | Warm cache, repeated document shapes |
-| Same scan, four concurrent callers | About 6 to 6.4 seconds each | Not the complete listing query |
-| 500,000 rows, list-like workload, 20 callers | Successful-request median about 304 seconds | Partial run, different query shape |
+| 50,000 rows, simple scan (warm cache) | 5.6–5.8s | Repeated document shapes, single caller |
+| 50,000 rows, 4 concurrent callers | 6.0–6.4s each | Scan only, without full list query |
+| 500,000 rows, list-like workload, 20 callers | ~304s median (completed subset) | Stopped early; includes dedup, sort, page + count |
 
-The last row included filtering, deduplication, sorting, and the page and count queries. Of 1,000 planned requests, 120 completed, 20 in-flight queries were deliberately cancelled, and 860 never ran. That's not a finished load test, and the 120 that completed aren't a fair latency sample. Data size and query shape both changed between rows, so this isn't a scaling curve either.
+The 500,000-row run was halted early: out of 1,000 planned requests, 120 finished, 20 in-flight queries were cancelled, and 860 never started. Because both row count and query shape changed (and the 120 completed requests are a biased subset), it is not a clean scaling curve. Even so, it showed that a 5.8-second single-caller test with low memory usage can still stall an endpoint under 20 concurrent users.
 
-What the numbers do show is clear enough: checking memory on a single scan tells you nothing about how the endpoint behaves under concurrency.
+## Why existing indexes did not cover it
 
-## Why the existing JSON index didn't help
+Existing GIN indexes on `jsonb` accelerate containment queries (`@>`), not arbitrary case-insensitive substring matching across serialized JSON text.
 
-A JSONB containment index answers "does this document contain this structure?" That's a different question from arbitrary substring search over serialized text. A trigram index on a matching expression can help PostgreSQL, but short terms, broad terms, and heap rechecks all eat into it.
+In PostgreSQL, a `pg_trgm` trigram index on a generated or expression text column can speed up `ILIKE '%term%'`, though short substrings, common tokens, and heap rechecks still degrade performance. Maintaining a separate searchable text projection avoids re-serializing JSON at read time, at the cost of write amplification and a backfill, and Apache Doris has its own indexing constraints so one database trick would not solve both backends anyway.
 
-A maintained search projection would avoid re-serializing on every query. Its cost moves to every write: each change to searchable content has to refresh the projection, plus a backfill. That's a real option, but this benchmark didn't measure it.
+## Outcome
 
-The columnar store had its own representation and indexing limits, so copying the PostgreSQL approach wasn't a plan for both engines either.
-
-## Where it landed
-
-I fixed the missing physical tenant restriction and verified it in the scan predicates. I wrote down the search contract around represented executions and grouped children, so the page, count, and expansion queries all agree. Neither of those meant the full endpoint would stay responsive under production concurrency.
-
-What was left was a product and query-design decision, with real numbers behind it: narrow what's searchable, maintain an indexed representation, or accept bounded expensive searches. "The query returns the right rows" had stopped being enough to choose between those.
+I shipped the explicit `tenant_id IN (...)` pruning fix in Doris (verified in `EXPLAIN`) and unified the search semantics across pagination, counts, and child expansion. For the broader JSON substring search feature, the benchmark numbers gave us concrete evidence not to turn unbounded text scans on in production without either narrowing the searchable fields, adding an indexed search projection, or capping the search scope.

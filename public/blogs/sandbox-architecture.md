@@ -1,101 +1,93 @@
 ---
-title: "What Must Survive When an Agent Worker Disappears?"
+title: "Designing Durable Sessions and Pinned Sandboxes for an Agent Runtime"
 date: "2026-09-06"
-description: "How I split an agent runtime into definitions, sessions, tasks, and pinned sandboxes so that a dead worker has a precise answer for what can be retried, what can be reloaded, and what is gone."
+description: "Separating definitions, sessions, tasks, and pinned sandbox assignments so worker crashes, budget pauses, and dead pods each have an explicit recovery path."
 author: "Pranav Nedungadi"
 tags: ["Agents", "Distributed Systems", "Kubernetes", "Architecture"]
 ---
 
-# What Must Survive When an Agent Worker Disappears?
+# Designing Durable Sessions and Pinned Sandboxes for an Agent Runtime
 
-Say a worker dies in the middle of an agent run. What does "retry" mean at that point?
+When a worker pod dies halfway through an agent run, "retry" can mean three very different things: re-claiming a queued scheduling job, reloading a multi-week conversation from disk, or reconnecting to a live browser session whose process just vanished with the pod.
 
-It might mean claiming the job again. It might mean reloading a conversation that has been open for three weeks. Or it might mean reconnecting to the browser that agent was logged into, and that browser died with the pod.
+Early on, all three sat behind a single `running` status. Separating those lifetimes into distinct objects and states is what made recovery predictable when workers restarted or pods disappeared.
 
-Those are three different lifetimes. When I started on the agent runtime I work on, they were easy to blur behind a single "running" status. Most of the design work was separating them, so that every failure had a specific answer for what survived and what didn't.
+## Three durable objects: definitions, sessions, and tasks
 
-## Three objects, and the fourth one I didn't build
+Our runtime models execution with three persisted records:
 
-The runtime has three durable things:
+- **Definition:** reusable specification of what may run (prompt instructions, resource references, permissions, budgets, execution mode). Edited by product owners; describes a type of work rather than a single run.
+- **Session:** one persistent conversation. Owns its inputs, workspace directory, transcript, results, and configuration snapshot.
+- **Task:** transient scheduling handle used to admit, claim, and dispatch work to a worker. Holds no prompt or conversation history of its own.
 
-- **A definition** says what may run: instructions, resource references, permissions, budgets, and execution mode. A product owner edits definitions. A definition describes a kind of work, not one instance of it.
-- **A session** is the conversation. It owns the inputs, results, workspace, transcript, and history. A human reads and replies to a session.
-- **A task** is a short-lived scheduling handle. It gets work admitted, claimed, and dispatched, and then it's gone. It has no prompt and no state of its own.
+Early drafts also included a fourth `Run` object representing each individual invocation. We dropped it before shipping because it duplicated state that `Task` already tracks while queued and `Session` already tracks while active. Persisting two separate status columns that both claim to know whether work is running inevitably drifts out of sync.
 
-On the first whiteboard sketch there was a fourth box, a "run" object for one invocation. I'm glad it never shipped. A run duplicates what the task already holds while work is queued and what the session holds once it's live. Persist it, and you have to keep it in sync with the session forever. Two statuses that both claim to say whether work is happening will eventually disagree, and every bug lives in that gap.
-
-Every trigger goes through the same path: periodic, manual, event-driven, or a human replying to an old conversation. Create a task, then dispatch it.
+Every trigger (manual, webhook, periodic schedule, or a human replying to a three-week-old conversation) enters the exact same path: enqueue a task against a session, admit it, and dispatch it to a worker.
 
 ```mermaid
 flowchart TD
-    D[Versioned execution definition] --> S[Persistent session]
+    D[Versioned definition] --> S[Persistent session]
     G[Manual, event, or periodic trigger] --> T[Dispatch task]
-    T --> A[Admission and claim]
+    T --> A[Admission + claim lock]
     A --> W[Worker turn]
     S --> W
-    W --> R[Results and transcript]
+    W --> R[Transcript + results]
     R --> S
     W --> X[Sandbox execution]
     X --> F[Session workspace]
-    H[Human reply or wait resolution] --> N[New dispatch task]
+    H[Human reply or wait timer] --> N[New dispatch task]
     N --> A
 ```
 
-Look at the bottom of the diagram: a new task can resume an existing session. When a workflow waits for a human, no Python function sits asleep holding a scheduler claim. The reply, or the timer, arrives later as a new event and goes through scheduling again like anything else.
+When a workflow pauses waiting for a human reply or a timer, no worker stays blocked holding a slot. The reply or timer simply creates a new dispatch task for the same session. Reopening a completed session also revives the existing session instead of forking a new one so the workspace and audit trace stay in one place.
 
-When a finished session gets a new message, it's still the same session. I revive it instead of forking a fresh one. A fork would throw away the workspace and the trace, and those are what make the conversation debuggable.
+## Snapshotting configuration and separating terminal states
 
-## Snapshot the configuration at the start
+When a session is created, it snapshots the execution configuration from its definition. Later edits to the definition apply only to new sessions, so a live run cannot change rules halfway through and old runs stay reproducible. Emergency kill switches and tenant revocations are enforced through their own explicit runtime checks rather than mutating historical snapshots.
 
-A session records the execution configuration it started with. Without that, someone editing a definition could change a run halfway through, and you'd never be able to reproduce its result.
+Terminal states also distinguish operational outcomes:
 
-So edits to a definition don't cascade into existing sessions. New sessions pick up the new snapshot.
+- A user stopping a run marks it `cancelled`.
+- Hitting a duration budget marks it `paused` (resumable), not `failed`.
+- Unrecoverable execution errors mark it `failed`.
 
-That doesn't mean revocation can wait until the next session. An emergency stop or a tenant access restriction needs its own explicit enforcement path. Quietly rewriting a historical snapshot isn't a substitute for designing that path.
+Separating `paused` from `failed` keeps alerting clean: a long agent hitting its time budget is expected behavior, while an actual crash should page someone.
 
-Terminal states get the same care. A user stopping a run is *cancelled*. Running out of the duration budget is *paused*, which can be resumed, not *failed*. That distinction keeps on-call sane. An expensive agent that hits its budget is normal and shouldn't page anyone. A hard failure is a different signal.
+## What shared storage can and cannot recover
 
-## Shared files are not a shared process
+Mounting the same network workspace on a replacement worker lets it reload transcripts and files. It does not bring back live process state:
 
-A replacement worker can read a session's transcript and workspace. It can't bring back a browser's DOM, a shell's environment, an open connection, or a Python interpreter's heap.
-
-That one distinction shapes the whole execution strategy:
-
-| State | Can shared storage alone recover it? |
+| State | Recoverable from shared filesystem alone? |
 | --- | --- |
-| Saved report or input file | Yes, if durably written |
-| Conversation transcript | Yes, through the session loader |
-| Browser login and live page | Not merely by mounting the same directory |
-| Open REPL variables | No, unless separately checkpointed |
+| Saved input or output file | Yes, once durably written |
+| Conversation transcript | Yes, via the session loader |
+| Logged-in browser tab / DOM | No, process memory died with the pod |
+| Open REPL / shell environment | No, unless checkpointed separately |
 
-For computer-use and long-running agents, the bottom two rows are the ones that matter. So a session that needs a live environment gets pinned to one sandbox.
+For computer-use and stateful long-running workflows, losing the pod means losing the live browser or shell process. Those sessions need to stay pinned to a specific sandbox pod rather than bouncing across a pool.
 
-## Pinning a session to a sandbox
+## Three-stage sandbox pinning
 
-The obvious way to do that is a sticky load balancer. The trouble is that stickiness both sides can re-derive on the fly has no record to check against. The control plane and the worker can disagree about which pod is current. When they do, you end up debugging from a screenshot that no longer matches the page.
+A stateless sticky load balancer is brittle here because the control plane and the proxy can silently disagree about which pod owns a session. We split pinning into three explicit stages:
 
-What worked for us instead has three stages.
+1. **Admission before session creation.** Placement happens before inserting the session row. Admission requires a verified ready image and a ready worker pool with an observed worker identity, returning a binding of artifact, image digest, policy fingerprint, pool, and endpoint. If any requirement is missing, creation fails cleanly rather than leaving a broken session row.
+2. **Durable assignment rows with leases and generations.** Each binding gets an assignment row recording the exact pod identity and endpoint, moving through `pending`, `active`, `degraded`, and `released`. Released assignments are never reused so a new session cannot inherit leftovers from an old pod. In pooled mode, the least-occupied pod with a matching egress policy is chosen; in dedicated mode, the pod must hold no other active session. Each row carries both a lease owner (who may reconcile right now) and a monotonic assignment/lease generation (which rejects delayed writes from a stalled reconciler whose lease already expired).
+3. **Fail-closed routing.** Every sandbox RPC verifies that tenant, session, worker identity, and assignment generation match the active assignment. Any mismatch returns an error instead of falling back to another warm pod, which would silently execute against the wrong process or an empty workspace.
 
-**Admission before the session exists.** Placement is decided before the session row is created, because that's the only point where refusing is clean. Admission requires a verified, ready image and a ready worker pool with an observed worker identity. It returns a single binding: artifact, image digest, policy fingerprint, worker pool, and endpoint. If any piece is missing, the session isn't created. A half-configured box is worse than a failed create.
+## Enforcing concurrency at the claim transaction
 
-**A durable assignment.** Each session binding gets one assignment row recording the actual pod identity and endpoint. It moves through *pending*, *active*, *degraded*, and *released*, and it carries a lease owner, a lease generation, and an assignment generation. A released assignment is never reused, because handing a recycled pod to a new session is how one session ends up with another session's leftovers. In pooled mode, the least-occupied eligible pod wins, and pods whose egress policies don't match are never co-located. In dedicated mode, the pod must not already belong to another active session.
+Checking concurrency limits in an API handler and checking them again in a worker with separate queries breaks under multiple replicas: two callers can both observe open capacity and exceed the cap.
 
-**Fail-closed routing.** Before a request reaches the sandbox, routing checks that the tenant, session, worker identity, and assignment generation all agree. A mismatch is an error. It never falls back to some other warm pod. That fallback would make the RPC succeed against an empty workspace or the wrong process, which is worse than failing.
+We moved concurrency enforcement into the single claim transaction under a row lock. Periodic schedules follow the same rule. The scheduler loop keeps no in-memory "last run" timestamps; on each tick it submits enabled schedules to admission, and the database decides under a lock on the schedule row whether a run is due or conflicts with an active run. Multiple scheduler replicas can suggest the same tick and only one gets admitted. Manual test runs are excluded from the automatic cadence check so an engineer testing a workflow does not delay the next scheduled run.
 
-Leases and generations solve different problems, and you need both. The lease limits who may reconcile an assignment right now. The generation lets the system reject a write from an owner whose lease has already been superseded, like a reconciler that paused for a while and woke up after a restart. Just recording an owner's name doesn't stop a delayed writer.
+Even with transactional admission, a process crash right after committing the database row and before publishing to the queue leaves an accepted task that never dispatches. Closing that gap requires an outbox or recoverable dispatch record, keeping `accepted` and `delivered` as separate tracked states.
 
-## Admission owns the concurrency decision
+## Explicit answers on failure
 
-A request handler can report that capacity looks available. That's an observation, not a reservation. The real check belongs where capacity is actually claimed, inside the same transaction as the claim.
+Splitting definitions, sessions, tasks, and pinned sandbox assignments means every failure mode maps to a concrete question:
 
-I learned that one the hard way. Checking a concurrency cap in the API and again in the worker, with two different queries, double-runs work under replicas. Each check passes on its own because each one reads a slightly stale count. The fix was to enforce the cap once, at the claim, under a row lock.
+- Worker died mid-turn: can the task claim be released and retried?
+- Session resumed later: which transcript checkpoint and config snapshot load?
+- Sandbox pod died: which live process state was lost and cannot be recovered from disk?
 
-Periodic work follows the same rule. The dispatcher is deliberately boring. On each tick it asks to run every enabled schedule, and it keeps no "last ran at" state in memory. The database decides, under a lock on the schedule, whether a run is due, whether another run conflicts, and which trigger caused it. Two dispatchers can make the same suggestion, but only one gets through admission. Manual runs don't reset the automatic cadence. Otherwise an analyst testing a workflow would quietly push back the next scheduled run.
-
-Admission doesn't solve delivery on its own, though. If the transaction commits and the process dies before enqueuing, the task is accepted but never delivered. Closing that gap takes a recoverable dispatch record or an outbox. "Accepted" and "delivered" are different states, and I keep them separate in the code.
-
-## Recovery should answer a specific question
-
-For a failed worker, I want to know whether the scheduling claim can be retried. For a resumed session, I want to know which transcript checkpoint was loaded. For a dead sandbox, I want to know which process state was lost.
-
-A single reassuring "resumable" label hides all three. The architecture I'd build again is the one where every failure state tells an operator exactly what survived and exactly what has to start over.
+Instead of promising generic "resumability", the runtime makes each boundary visible so operators and callers know exactly what survived.

@@ -1,164 +1,127 @@
 ---
-title: "Shared Memory for Agents That Never Meet"
+title: "Building a Shared Memory Store for Independent Agents in PostgreSQL"
 date: "2026-07-27"
-description: "How we built a long-lived memory that many agents read and write: context and entity nodes in Postgres with pgvector, a write path that never loses the original, entity merging without duplicates, entity-first correlation across runs, and an idempotent usage table built for constant reads and writes."
+description: "Designing shared agent memory on PostgreSQL and pgvector: separating context and entity nodes, saving raw inputs before extraction, merging duplicate entities, and tracking usage without slowing down reads."
 author: "Pranav Nedungadi"
 tags: ["PostgreSQL", "pgvector", "Agents", "Data Modeling", "Architecture"]
 ---
 
-# Shared Memory for Agents That Never Meet
+# Building a Shared Memory Store for Independent Agents in PostgreSQL
 
-Two agents never talk to each other. One runs on Monday and learns that an IP address belongs to a partner's VPN gateway. The other runs on Thursday, for a different reason, and stumbles on the same IP. Unless something carries that knowledge from Monday to Thursday, the second agent starts from nothing and may well reach the opposite conclusion.
+Independent agent runs have no built-in way to share what they learn. If one agent investigates an incident on Monday and learns that an IP address belongs to a partner's VPN gateway, a different agent encountering the same IP on Thursday starts from scratch unless that fact was persisted somewhere both can query.
 
-Context memory is that something: a shared, long-lived store that every agent can read and write, and that people can add to as well. People add documents, rules and how-to guides. Agents add what they learn while they work. This post covers how it was structured, how writes and reads flowed, and how one small table let us see which runs relied on which pieces of knowledge.
+We built a shared context memory store that both humans and agents can read from and write to. People upload runbooks, rules, and environment notes; agents write back facts they discover during runs. This post covers the data model, the write and merge pipeline, how queries correlate knowledge across runs, and how we tracked which memories each run actually used.
 
-## Two kinds of node
+## Splitting knowledge into context nodes and entity nodes
 
-Everything in memory is one of two node types.
+Everything in memory is stored as one of two node types:
 
-A **context node** is a piece of knowledge: a sentence, a paragraph, a rule, a guide. Along with its text it carries:
+- **Context nodes** hold a piece of knowledge: a fact, a rule, or a guide. Each carries its text, categories (including whether it is an instruction), a context timestamp (when the fact applied), creation time, creator (human or agent), source reference (run or uploaded file), scope (global or tenant), active/inactive state, and a list of linked entity IDs.
+- **Entity nodes** represent concrete things like a user, host, domain, or IP address. Each has a type, typed attributes, a plain-text description, a risk level, and tags that can evolve over time.
 
-- categories (what kind of knowledge it is, including whether it's an instruction the agent should follow)
-- a context timestamp (when the fact was true) and a creation time
-- who created it, a person or a specific agent
-- where it came from: the run or uploaded file that produced it
-- a scope, either global or one tenant
-- a state, active or inactive
-- the IDs of the entities it mentions
+Linking context nodes to entity IDs is what allows cross-run lookup. When Thursday's agent encounters an IP address, it resolves the entity first and pulls every context node pointing at that entity ID.
 
-An **entity node** is a thing in the world: a user, a host, a domain, an IP address. It has a type, typed attributes, a natural-language description, and a risk level and tags that can change as more is learned.
+## Storing vectors and metadata together in PostgreSQL
 
-The link between them is the important part. A context node points at the entities it is about. That's what lets the Thursday agent go from "this IP" to "everything anyone ever learned about this IP".
-
-## One store for vectors and metadata
-
-Both node types live in Postgres with [pgvector](https://github.com/pgvector/pgvector), through [LangChain](https://www.langchain.com)'s Postgres vector store. Every tenant gets two collections, one for context nodes and one for entity nodes, and global knowledge lives in a reserved collection of its own. Collections share a single embedding table. Each row holds the text, its embedding, and the full node as JSONB metadata.
+Both node types live in PostgreSQL using [pgvector](https://github.com/pgvector/pgvector) through [LangChain](https://www.langchain.com)'s Postgres vector store. Each tenant gets two collections (one for contexts, one for entities), and shared baseline knowledge sits in a global collection. All collections share one embedding table where each row holds the text, vector embedding, and full node payload in JSONB metadata.
 
 ```mermaid
 flowchart TD
-    A[Agents and people] --> M[Context memory service]
+    A[Agents and humans] --> M[Context memory service]
     M --> C[Tenant context collection]
     M --> E[Tenant entity collection]
     M --> G[Global context collection]
-    C --> T[Shared embedding table with JSONB metadata]
+    C --> T[Shared pgvector table + JSONB metadata]
     E --> T
     G --> T
-    M --> U[Usage and access table in the tenant schema]
+    M --> U[Per-tenant usage table]
 ```
 
-We deliberately didn't run a separate vector database next to the main one. Most reads aren't purely semantic. They're "contexts about these entities, in these categories, from this time window, that are still active", with an optional similarity query on top. Keeping embeddings and metadata in the same row means one query can do both, inside the same database that already held everything else.
+We avoided running a standalone vector database alongside Postgres because very few of our queries are purely semantic. Most lookups filter on entity IDs, categories, active state, and time windows, with similarity search applied on top when a query string is present. Keeping vectors and metadata in the same row lets one Postgres query handle both.
 
-That decision led to three access paths, each used for a different job:
+That gave us three distinct query paths:
 
-- **Similarity plus filter** when there's a query string: nearest neighbours, constrained by a metadata filter.
-- **Metadata only** when there isn't: the same filter, ordered by creation time, with no embedding call and no vector scan at all.
-- **IDs only, by cursor** for bulk maintenance: return just the matching IDs in ID order, starting after the last ID seen. This never uses offsets, so scanning a big collection costs the same on every page.
+1. Similarity search plus JSONB metadata filter when a caller supplies a search string.
+2. Metadata-only queries ordered by creation time when there is no search string, skipping both the embedding call and the vector scan.
+3. Cursor-paginated ID scans (returning IDs strictly greater than the last seen ID) for background maintenance jobs, keeping page cost flat without `OFFSET`.
 
-Updates to state, risk or tags merge into the JSONB metadata in place. Nothing gets re-embedded unless the text itself changes.
+State, risk, and tag updates merge into the JSONB column in place. We only re-embed a row if its text actually changes.
 
-## Writing: keep the original first
+## Write path: save the original text first
 
-Adding knowledge is the expensive direction, because understanding a document takes several model calls. The write path was ordered so that a failure at any step costs as little as possible.
+Ingesting a document takes several LLM calls (categorization, entity extraction, merging, and splitting), so any step in the pipeline can fail or time out. We ordered the write path so a failure partway through still leaves usable data behind.
 
 ```mermaid
 flowchart TD
-    R[Raw text arrives] --> K[Categorize]
-    K --> P[Save parent context as raw data]
+    R[Raw text] --> K[Infer missing categories]
+    K --> P[Insert parent context row]
     P --> X[Extract entities]
-    X --> D[Merge with existing entities]
-    D --> L[Link parent to entity IDs]
+    X --> D[Match and merge entities]
+    D --> L[Attach entity IDs to parent]
     L --> S[Split into focused sub-contexts]
-    S --> W[Save sub-contexts]
+    S --> W[Insert sub-contexts]
 ```
 
-1. **Categorize.** Some categories are known up front (a person uploading a rulebook says so). A model infers the rest.
-2. **Save the parent immediately.** The raw text goes into memory as a parent context before anything else happens. If extraction or splitting fails later, the original is still there and still searchable. A partial result beats an empty one.
-3. **Optionally return now.** Callers that don't need the derived nodes, like a person uploading a file, get the parent back at once. Everything else continues in the background.
-4. **Extract and merge entities.** Entities mentioned in the text are pulled out, incomplete ones are dropped, and each is merged into memory (next section).
-5. **Link.** The parent is updated with the IDs of its entities.
-6. **Split.** The text is broken into small, focused sub-contexts, each pointing back at its parent and at the entities it mentions. Instructions such as rules and step-by-step guides are split separately from facts, because they're used differently.
+After filling in any missing categories, we immediately persist the raw text as a parent context node. Callers like file uploads can return right away while entity extraction and splitting finish in the background. If extraction fails later, the original content is still saved and searchable.
 
-Context IDs are a hash of the tenant and the content. Writing the same text twice produces the same ID, so a retry or a second agent learning the same fact is a no-op, not a duplicate.
+After entities are extracted and linked onto the parent, long documents are split into smaller sub-contexts linked back to both the parent and the entities they mention. Procedural instructions (rules and guides) are split separately from factual notes because agents consume them differently.
 
-## Merging entities without duplicates
+Context IDs are hashed from the tenant plus content. Re-ingesting identical text during a retry or across two agents produces the same ID and turns into a no-op instead of creating duplicates.
 
-Every agent that learns something about an entity would otherwise create a new copy of it. Merging is what keeps one IP address as one node.
+## Deduplicating and merging entities
 
-For each extracted entity:
+Without merging, every agent mentioning the same host or IP would create a new entity node and break cross-run correlation. Each extracted entity goes through a three-step merge:
 
-1. **Exact match first.** If the entity type has identifying attributes, such as the address of an IP or the name of a domain, look for a node with exactly those values.
-2. **Fuzzy match if needed.** Otherwise, run a similarity search over entities of the same type and ask a model whether any candidate is the same thing.
-3. **Merge or insert.** On a match, a model combines the two descriptions and reconciles risk and tags, list attributes are unioned, and the existing node is updated in place with its original ID and creation time kept. With no match, the entity is inserted as new.
+1. If the entity type has exact identifying attributes (like an IP address or domain name), look up an existing node with matching attribute values.
+2. If there is no exact match, run a vector similarity search restricted to the same entity type and ask a model whether any candidate refers to the same entity.
+3. On a match, merge descriptions, risk, and tags, union list attributes, and update the existing node in place while keeping its original ID and creation timestamp. Otherwise insert a new entity.
 
-Concurrency needed care. Two entities of the *same type* merging at the same time can both decide "no match" and insert twins. So entities were grouped by type: different types merged in parallel, entities of the same type merged one after another, and a semaphore capped how many merges ran at once overall.
+Running merges blindly in parallel causes a race: two concurrent extractions of the same entity type can both see "no match" and insert duplicates. We grouped extracted entities by type so different types merge concurrently while entities of the same type serialize, with a global semaphore bounding total concurrent LLM merges.
 
-## Reading: filters, scope, and the time window
+## Query rules and cross-run correlation
 
-Reads build a single filter out of whatever the caller knows:
+Reads accept filters for source runs (include/exclude), categories, entity IDs, time bounds on context timestamps, active state, and origin (human-only vs human-plus-agent). Treating missing `state` fields as active let us introduce soft deactivation without backfilling older rows.
 
-- the source runs to include or exclude
-- categories and entity IDs, matched by overlap with the node's lists
-- a time window on the context timestamp
-- state, where "active" also matches older nodes written before the state field existed, so adding the field needed no backfill
-- origin: only what people added, or agent-learned knowledge as well
+Two filtering rules mattered most in practice:
 
-Two rules shaped the results. First, long raw parents were dropped in favour of their sub-contexts unless the caller asked for raw data, so the agent got the relevant paragraph instead of the whole document. Second, **human-added knowledge ignored the time window and agent-learned knowledge respected it.** A rule a person wrote last year still applies today. A fact an agent inferred last year may be stale. In practice that meant two queries, merged: one for human knowledge with no time bounds, one for agent knowledge with them.
+- By default, raw parent documents are suppressed when their derived sub-contexts exist, so agents receive targeted paragraphs instead of whole uploaded files.
+- Time windows apply to agent-learned facts, not human-written rules. A runbook uploaded a year ago is still valid; an observation an agent inferred a year ago may be stale. Reads run two queries (unbounded human entries and time-bounded agent entries) and merge the results.
 
-## Correlating across agents and runs
+To answer "what do we know about these indicators?", correlation works entity-first: resolve matching entities (exact or permissive), fetch all context nodes whose entity list overlaps those IDs under the human/agent time rules, keep only entities referenced by the returned contexts, and deduplicate by ID. Because every context records its source run, a caller can exclude its own run or restrict results to human input.
 
-The Thursday agent's question, "what do we know about this?", was answered entity-first:
+## Tracking memory usage on the hot read path
 
-1. Find the entity nodes that match what the agent is looking at, either exactly or permissively.
-2. Fetch every context node whose entity list overlaps those IDs, from any agent and any run, using the human-versus-agent time rules above.
-3. Keep only the entities that actually appear in the returned contexts, and deduplicate both lists by ID.
-
-This is where the shared design paid off. The contexts in step 2 can come from a person's upload, a run by one agent last month, and a run by a different agent yesterday. None of those writers knew about each other. They only had to agree on the entity, and merging made sure there was only one.
-
-Each context also kept its source reference, so the reader could tell *where* a piece of knowledge came from and choose to exclude its own run or trust only human input.
-
-## The usage table: built for constant writes
-
-Memory answers "what do we know?". We also wanted the reverse: which runs used which knowledge, and which knowledge is actually used. That came from a usage and access table in each tenant's schema:
+We also wanted reverse visibility: which runs relied on which memories, and which stored memories were actually getting used. We added a per-tenant usage table:
 
 ```text
-node id | node type (context or entity) | kind (usage or access) | subject type | subject id
-        | extra context (JSONB) | created at | updated at
+node_id | node_type (context|entity) | kind (usage|access)
+        | subject_type | subject_id | extra_context (jsonb)
+        | created_at | updated_at
 ```
 
-A *subject* is whatever consumed the memory: a particular run of a particular agent, or another part of the product. Every read that returned nodes wrote rows here, so this table took writes on the hottest path in the system. It was designed around that:
+Every memory read writes rows here, making it the highest-write table in the subsystem. A few design choices kept it out of the way of agents:
 
-- **One row per relationship, not per event.** A unique constraint covers node, node type, kind, subject type and subject, with null subjects treated as equal. Reading the same context ten times in one run is one row whose timestamp moves, not ten rows.
-- **Idempotent batch upserts.** Each read wrote all its rows in one bulk insert that updated the timestamp and extra context on conflict. Retries and concurrent readers converged on the same rows instead of failing or duplicating.
-- **Normalize, then deduplicate.** IDs were trimmed before deduplicating the batch. Without that, `" abc "` and `"abc"` pass deduplication as two values and then collide inside the same upsert statement, which Postgres rejects.
-- **Indexes that lead with the subject.** Two composite indexes start with subject type and subject ID and end with created and updated time. "Which memories did this run use, in order?" is a single index range scan. The node ID has its own index for the reverse question.
-- **Never fail the read.** Tracking ran after results were computed and swallowed its own errors. Losing a usage row is a gap in analytics; failing a memory read stalls an agent.
-- **Only real nodes.** Entity usage was checked against memory before writing, so the table never pointed at entities that didn't exist.
+- A unique constraint over `(node_id, node_type, kind, subject_type, subject_id)` (treating null subjects as equal) keeps one row per relationship. Reading the same memory ten times in one run updates `updated_at` in place instead of appending ten rows.
+- Each read issues a single batch `INSERT ... ON CONFLICT DO UPDATE`. Before building the batch, we trim and normalize IDs and deduplicate in memory; otherwise `" abc "` and `"abc"` look distinct to Python and collide inside the same Postgres `ON CONFLICT` statement, which fails the query.
+- Composite indexes lead with `(subject_type, subject_id, created_at)` and `(subject_type, subject_id, updated_at)` so listing all memories used by a run is a single range scan, with a separate index on `node_id` for reverse lookups.
+- Usage logging runs after query results are assembled and catches its own exceptions. Missing an analytics row is fine; failing a memory read stalls the agent.
+- Entity IDs are verified against existing nodes before recording usage so the table stays clean of dangling references.
 
-With this table, two runs that leaned on the same context were linked by a join, and a rerun could look up exactly which memories the first attempt had used.
+## Decaying stale agent knowledge
 
-## Decay: forgetting what agents learned
+Unbounded agent-learned memory degrades over time as outdated conclusions crowd out current ones. A per-tenant scheduled retention job walks active, agent-created context nodes older than a configured cutoff using the ID cursor scan and marks them inactive via a JSONB metadata merge.
 
-Memory that only grows gets worse over time, because stale agent conclusions crowd out current ones. So agent-learned knowledge decayed.
+Deactivating instead of deleting keeps historical nodes available for audit and lets humans re-enable them. Human-created entries are excluded from the query, a lock prevents overlapping workers from running retention simultaneously, and metadata-only updates avoid re-embedding costs.
 
-A scheduled retention job, enabled per tenant, walked each tenant's context collection. It selected nodes that were active, created by an agent, and older than a cutoff, and marked them inactive. A few properties made it safe to run against a store that agents were using at the same time:
+## Cross-tenant scope and open trade-offs
 
-- **Inactive, not deleted.** Decayed nodes stopped appearing in default reads but stayed available for audit, and a person could reactivate one.
-- **Human knowledge never decayed.** The job only matched agent-created nodes.
-- **Cursor batches.** It used the ID-only cursor scan described earlier, a batch at a time, so a large tenant didn't mean one huge query.
-- **Metadata-only writes.** Marking a node inactive is a JSONB merge. No embeddings were recomputed, so decay cost a few cheap updates, not model calls.
-- **One run per cycle.** A lock made sure only one worker ran retention at a time, even with many workers alive.
+General knowledge lives in the global collection and can be merged into tenant reads. Parent organizations managing child tenants can also copy context nodes into child tenants. Because these are copies rather than shared pointers, each child can edit or deactivate its own entries independently.
 
-## Scope across tenants
+A few trade-offs remain:
 
-Most knowledge belongs to a single tenant. Some, like general guidance, is useful everywhere, so it lives in the global collection, and reads can combine global and tenant results. For organizations that manage other tenants, contexts can be copied from one tenant to another. That's a copy, not a shared reference, so each tenant can later edit or deactivate its own version.
+- **JSONB filters vs real columns:** keeping node fields in JSONB made early schema changes painless, though heavily filtered keys eventually need dedicated columns and indexes.
+- **LLM-assisted entity merges:** fuzzy matching catches variations exact keys miss, at the cost of extra model calls and occasional bad merges. Checking exact attributes first keeps fuzzy merges rare.
+- **Async post-processing:** returning immediately after saving the raw parent keeps uploads fast, with a brief window before entities and sub-contexts appear.
+- **Single shared embedding table:** operating one table is simple, though every tenant's rows share the same table and vector index.
 
-## Trade-offs
-
-- **JSONB versus columns.** Filtering on metadata keys kept the schema flexible as node fields evolved, but those filters are only as fast as the indexes behind them, and a frequently filtered key eventually wants to become a real column.
-- **Model-assisted merging.** Asking a model "is this the same entity?" catches matches that string comparison misses, at the cost of a model call per uncertain merge and the occasional wrong call. Exact matching first keeps those calls rare.
-- **Background completion.** Returning after the parent is saved makes uploads feel instant. The cost is a short window where the parent exists but its entities and sub-contexts don't yet.
-- **One shared embedding table.** Collections in one table are simple to operate and query, but every tenant's growth lands in the same table and the same vector index.
-
-The core idea is simple to state: separate *what is known* (context) from *what it's about* (entities), make writes idempotent everywhere, and keep the original before deriving anything from it. Agents that never meet only have to agree on the entity, and the rest follows from that.
-
-This memory is one of the things agents reach through the [agent harness](/blogs/agent-harness-architecture).
+This store is one of the backing services agents access through the [agent harness](/blogs/agent-harness-architecture).
