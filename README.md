@@ -1,91 +1,102 @@
-# Personal Portfolio
+# Portfolio
 
-A modern, responsive portfolio website built with Next.js that showcases experience, projects, skills and blog content.
+Personal portfolio and engineering blog for Pranav Nedungadi, built with Next.js (App Router) and deployed to Firebase Hosting.
 
-Visit the live demo at: https://portfolio-pranavs-projects-1ca3ecef.vercel.app/
+- Live site: https://pnpv12.web.app
+- Writing: https://pnpv12.web.app/blogs
+- RSS feed: https://pnpv12.web.app/feed.xml
 
-View the blogs at: https://portfolio-pranavs-projects-1ca3ecef.vercel.app/blogs
+## Stack
+
+- **Framework:** Next.js 16, React 19, TypeScript
+- **Styling:** Tailwind CSS v4 (`@tailwindcss/postcss`, `@tailwindcss/typography`) with custom CSS design tokens
+- **Blog pipeline:** `gray-matter`, `marked`, `shiki` (dual light/dark themes), `mermaid` v13, `html-react-parser`
+- **Icons:** `react-icons`
+- **Hosting:** Firebase Hosting via GitHub Actions
 
 ## Features
 
-- 🌓 Dark/Light mode along with various themes with theme persistence
-- 💼 Professional experience timeline
-- 🛠️ Skills visualization with interactive tag sphere
-- 📱 Fully responsive design
-- 📝 Blog integration
-- 🎯 Project showcase
-- ✨ Smooth animations and transitions
+- Static prerendered pages for the home page, blog index, individual posts, OG cards, RSS (`/feed.xml`), `robots.txt`, and `sitemap.xml`
+- Light and dark color scheme with `light-dark()` OKLCH tokens and persistence
+- Markdown blog with code highlighting, copy-code controls, Mermaid diagrams with an expand dialog, sticky table of contents, reading progress bar, and related-post suggestions
+- Generated OpenGraph social cards per route and post, plus JSON-LD structured data
+- Interactive 3D skill sphere in the intro section
 
-## Tech Stack
+## Local Development
 
-- Next.js
-- TypeScript
-- TailwindCSS
-- DaisyUI
-- React Icons
+Requires Node.js 20+.
 
-## Getting Started
-
-1. Clone the repository:
-
+```bash
 git clone https://github.com/npv12/portfolio.git
+cd portfolio
+npm ci
+npm run dev
+```
 
+Open [http://localhost:3000](http://localhost:3000).
 
-2. Install dependencies:
+### Scripts
 
-yarn install
+- `npm run dev` — start local dev server
+- `npm run build` — type-check and build all static routes
+- `npm run start` — serve the production build locally
+- `npm run lint` — run ESLint (`eslint-config-next`)
+- `npm run beautify` — format JS/TS/JSON files with Prettier
 
+## Content & Customization
 
-3. Run the development server:
+Personal data lives under `src/data/`:
 
-yarn dev
+- `src/data/basic.ts` — name, role, site URL, contact and social links
+- `src/data/experience.ts` — work history
+- `src/data/projects.ts` — featured projects and blog links
+- `src/data/skills.ts` — skill groups and icons
 
+Resume PDF lives at `public/resume.pdf`.
 
-4. Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+### Adding a Blog Post
 
-## Customization
+Drop a Markdown file in `public/blogs/<slug>.md` with frontmatter:
 
-Personal data lives in `src/data/`:
+```markdown
+---
+title: "Post Title"
+date: "2026-12-23"
+description: "One-line summary shown in the index, meta tags, and OG card."
+author: "Pranav Nedungadi"
+tags: ["PostgreSQL", "Python"]
+---
+```
 
-- `basic.ts`: name, role, contact links
-- `experience.ts`: work history
-- `projects.ts`: projects
-- `skills.ts`: toolbox
-
-Blog posts are Markdown files in `public/blogs/`.
+All `.md` files in `public/blogs/` are picked up automatically by `src/lib/blogs.ts` and prerendered during `npm run build`.
 
 ## Project Structure
 
-```
+```text
+public/
+├── blogs/        # Markdown blog posts
+└── resume.pdf    # Downloadable resume
 src/
-├── app/          # Routes only: pages, layout, metadata, OG images, feeds
-├── components/   # Shared UI (article/ holds blog-post widgets)
-├── sections/     # Home page sections: Intro, Experience, Projects, …
-├── data/         # Personal content
-├── lib/          # Server helpers: blog loading, Markdown, OG cards
-├── theme/        # Light/dark scheme state and the build-time palette
-├── styles/       # CSS: tokens, base, components, sections, blog
-└── types/        # Shared TypeScript types
+├── app/          # App Router pages, layout, OG images, RSS feed, sitemap, robots
+├── components/   # Shared UI components (article/ holds TOC, copy-code, reading progress)
+├── data/         # Personal info, experience, projects, skills
+├── lib/          # Blog loader, Markdown/Shiki renderer, OG card renderer
+├── sections/     # Home page sections (Intro, Experience, Projects, Writing, Skills, Contact)
+├── styles/       # Design tokens, base styles, component/section/blog stylesheets
+├── theme/        # Light/dark scheme helpers and build-time palette mirror
+└── types/        # Shared TypeScript interfaces
 ```
 
-### Colour system
+### Color System
 
-`src/styles/tokens.css` defines two 12-step scales (`sage` neutral, `blue`
-accent) as `light-dark()` pairs, and semantic tokens (`--paper`, `--ink`,
-`--line`, `--signal`, …) that components use. To change the palette, edit the
-scale steps there and mirror them in `src/theme/palette.ts`, which feeds the
-social cards, icon and browser theme colour.
+`src/styles/tokens.css` defines two OKLCH scales (`sage` neutral and `blue` accent) as `light-dark()` pairs and maps them onto semantic tokens (`--paper`, `--ink`, `--line`, `--signal`, etc.).
 
-## Contributing
+`src/theme/palette.ts` mirrors those values at build time for OG cards, icons, and browser `theme-color` metadata. Keep both files in sync when changing colors (and update `src/app/icon.svg` if the static favicon colors change).
 
-Feel free to fork this project and customize it for your own use. If you find any bugs or have suggestions, please open an issue.
+## Deployment
 
-## Acknowledgements
-Special thanks to:
-- [Cody AI](https://sourcegraph.com/cody) for code assistance
-- [DaisyUI](https://daisyui.com/) for beautiful UI components
-- [Next.js](https://nextjs.org/) for the amazing framework
-- [TailwindCSS](https://tailwindcss.com/) for the utility-first CSS
-- Various open source projects and their maintainers for inspiration
+Merges to `main` build and deploy automatically to Firebase Hosting via `.github/workflows/firebase-hosting-merge.yml`. Pull requests create preview channels via `.github/workflows/firebase-hosting-pull-request.yml`.
 
-If I missed acknowledging someone, please reach out at pranav10121@gmail.com and I will ensure they are included.
+## License
+
+MIT — see [LICENSE](LICENSE).
